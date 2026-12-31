@@ -7,7 +7,8 @@ import {
   applyAction, createGame, normaliseConfig, setConnected, tick, viewFor, DEFAULT_CONFIG, MAX_PLAYERS,
 } from './engine.js';
 
-const ID_PREFIX = 'baku-card-game-v1-';
+// Raise the version when the messages change, so that old and new pages cannot join each other.
+const ID_PREFIX = 'baku-card-game-v2-';
 // No letters or digits that are easily confused when read aloud.
 const CODE_LETTERS = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789';
 const CODE_LENGTH = 5;

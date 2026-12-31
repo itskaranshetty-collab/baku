@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Baku</title>
   <meta name="description" content="Baku, an online card game of memory and nerve for 2 to 6 players.">
-  <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><rect x='6' y='2' width='20' height='28' rx='3' fill='%23b3261e'/><text x='16' y='22' font-size='16' font-family='Georgia' text-anchor='middle' fill='white'>B</text></svg>">
+  <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><rect x='6' y='2' width='20' height='28' rx='3' fill='%232a6f7a'/><text x='16' y='22' font-size='16' font-family='Georgia' text-anchor='middle' fill='white'>B</text></svg>">
   <link rel="stylesheet" href="css/style.css">
 </head>
 <body>
@@ -57,11 +57,10 @@
           <input id="cfg-rounds" type="number" min="1" max="20" step="1"></label>
         <label class="field"><span>Jokers</span>
           <select id="cfg-jokers"><option value="2">2</option><option value="3">3</option></select></label>
-        <label class="field"><span>Seconds to match</span>
-          <input id="cfg-window" type="number" min="2" max="20" step="1"></label>
       </fieldset>
       <button id="start" class="btn btn-primary btn-large" type="button" hidden>Deal the cards</button>
       <p id="lobby-hint" class="hint"></p>
+      <p class="hint">Got a match? Tap your card, then tap the stack to throw it away.</p>
     </section>
 
     <section id="screen-table" class="screen table" hidden>
@@ -75,7 +74,7 @@
           <span id="deck-count" class="pile-label"></span>
         </div>
         <div class="pile">
-          <div id="stack" class="card stack"></div>
+          <button id="stack" class="card stack" type="button" aria-label="Stack"></button>
           <span id="stack-label" class="pile-label">Stack</span>
         </div>
         <div id="drawn-pile" class="pile drawn-pile">
@@ -84,21 +83,15 @@
         </div>
       </div>
 
-      <p id="latest" class="latest" aria-hidden="true"></p>
-
-      <div id="status" class="status" data-tone="wait">
-        <div aria-live="polite">
-          <p id="prompt-title" class="prompt-title"></p>
-          <p id="prompt" class="prompt"></p>
-        </div>
-        <div id="timer" class="timer" aria-hidden="true"><div id="timer-bar" class="timer-bar"></div></div>
+      <div class="status">
+        <p id="prompt" class="prompt" aria-live="polite"></p>
         <div id="actions" class="actions"></div>
       </div>
 
       <div id="my-seat" class="my-seat"></div>
 
-      <div class="bottom-bar">
-        <button id="baku" class="btn btn-baku" type="button">Call Baku!</button>
+      <div id="bottom-bar" class="bottom-bar">
+        <button id="baku" class="btn btn-baku" type="button">Baku!</button>
       </div>
 
       <details class="log-panel" open>
@@ -149,13 +142,17 @@
 
     <h3>On your turn</h3>
     <ol>
-      <li>Draw the top card of the face-down pile.</li>
-      <li>Either keep it, which means it must replace one of your cards, and that card goes to the stack. Or play the drawn card straight to the stack.</li>
-      <li>Once a card lands on the stack, everyone, including you, can throw away a card of the same number. Press Throw away, then tap your card. There are a few seconds to do this (8 by default; the host can change it), and several players can do it. If everyone passes, play moves on early. A wrong card costs +5, is shown to everyone, and goes back to its place.</li>
+      <li>Tap the pile to draw its top card.</li>
+      <li>To keep it, tap the card of yours it should replace. That card goes to the stack.</li>
+      <li>To play it instead, tap the stack.</li>
     </ol>
 
+    <h3>Throwing away matching cards</h3>
+    <p>If you have a card with the same number as the top of the stack, you can throw it away, whoever's turn it is. <strong>Tap your card, then tap the stack.</strong></p>
+    <p>There is no timer: everyone has a chance until a different card lands on top, so be quick. Several players can match the same card. A wrong card costs +5, is shown to everyone for a moment, and goes back to its place. If you are just too late, it costs nothing.</p>
+
     <h3>Power cards</h3>
-    <p>Power cards are optional, and only work when drawn from the pile and played straight to the stack. They only work on top-row cards and are used after the matching time ends.</p>
+    <p>Power cards are optional, and only work when drawn from the pile and played straight to the stack. They only work on top-row cards and are used straight away, before the next turn.</p>
     <ul>
       <li><strong>7:</strong> look at one of your own top cards.</li>
       <li><strong>8:</strong> look at one of another player's top cards.</li>
@@ -164,12 +161,12 @@
     </ul>
 
     <h3>Claiming an Ace or Joker</h3>
-    <p>When an Ace or Joker is thrown on the stack, any player can claim it.</p>
+    <p>While an Ace or Joker is on top of the stack, any player can claim it: tap the cards you are giving up, then tap the stack.</p>
     <ul>
       <li>With 4 cards: play two cards that add up to 9. Negatives count, so 10 + Ace and Jack + Joker both work.</li>
       <li>With 3 cards: play a single 9.</li>
     </ul>
-    <p>The cards you play go to the stack and the Ace or Joker takes a place they left, so either way you end up with 3 cards. With 1 or 2 cards you cannot claim. The first correct claim wins. A wrong claim costs +5 and your cards go back.</p>
+    <p>The Ace or Joker takes the place of the first card you tapped, and the last card you tapped ends up on top of the stack, where others can match it. Either way you end up with 3 cards. With 1 or 2 cards you cannot claim. The first correct claim wins. A wrong claim costs +5 and your cards go back.</p>
 
     <h3>Ending a round</h3>
     <p>Anyone can call Baku at any time once play has started, except while a power card is being used. Most people wait for 2 full rounds of turns.</p>

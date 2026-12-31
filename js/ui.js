@@ -2,28 +2,39 @@
 // and reports what the player wants to do through the callbacks.
 
 import {
-  FAILED_BAKU_PENALTY, JOKER, MAX_PLAYERS, MIN_PLAYERS, PENALTY,
-  POWER_LOOK_MS, START_LOOK_MS, TOP_SLOTS, rankName,
+  BOTTOM_SLOTS, FAILED_BAKU_PENALTY, JOKER, MAX_PLAYERS, MIN_PLAYERS, PENALTY, TOP_SLOTS, isNegative, rankName,
 } from './engine.js';
 
 const SUIT_SYMBOLS = { S: '\u2660', H: '\u2665', D: '\u2666', C: '\u2663' };
 const SUIT_NAMES = { S: 'spades', H: 'hearts', D: 'diamonds', C: 'clubs' };
 const SLOT_NAMES = ['top left', 'top right', 'bottom left', 'bottom right'];
 const ALL_SLOTS = [0, 1, 2, 3];
+// Nobody reacts to a new top card this quickly, so a tap this soon was aimed at the old one.
+const REACTION_MS = 300;
+// For the same reason, a throw tapped this soon after the top card is covered still goes to the old one.
+const LAST_TAP_MS = 250;
+// Stops a double tap from being sent twice while waiting for the host's answer.
+const RESEND_MS = 400;
 
 const $ = (id) => document.getElementById(id);
 
 export function createUI(callbacks) {
   let view = null;
-  let receivedAt = 0;
-  let selectionKey = '';
+  let topSeenAt = 0;
+  let lockedUntil = 0;
+  let stepKey = '';
   let selection = emptySelection();
+  let lastChance = null; // the throw that was ready when the top card changed
   let actionsSignature = '';
   let buttonHandlers = [];
   let toastTimer = null;
   const seats = new Map();
 
-  const act = (action) => callbacks.onAction(action);
+  function act(action) {
+    if (performance.now() < lockedUntil) return;
+    lockedUntil = performance.now() + RESEND_MS;
+    callbacks.onAction(action);
+  }
 
   // -------------------------------------------------------------- screens
 
@@ -73,7 +84,6 @@ export function createUI(callbacks) {
     $('lobby-settings').disabled = !isHost;
     setValue('cfg-rounds', lobby.config.rounds);
     setValue('cfg-jokers', lobby.config.jokers);
-    setValue('cfg-window', lobby.config.windowMs / 1000);
     const enough = lobby.players.length >= MIN_PLAYERS;
     $('start').hidden = !isHost;
     $('start').disabled = !enough;
@@ -91,17 +101,23 @@ export function createUI(callbacks) {
 
   function renderGame(nextView) {
     const penaltyBefore = view?.round === nextView.round ? mySeat().penalty : 0;
+    if (view?.top?.id !== nextView.top?.id) {
+      topSeenAt = performance.now();
+      lastChance = selection.slots.length && view.round === nextView.round ? selection : null;
+      if (lastChance) setTimeout(redraw, LAST_TAP_MS + 10);
+    }
     view = nextView;
-    receivedAt = performance.now();
-    if (view.phase === 'window' && mySeat().penalty > penaltyBefore) {
-      toast(`Wrong card: +${mySeat().penalty - penaltyBefore} points.`);
-    }
+    lockedUntil = 0;
+    const penalty = mySeat().penalty - penaltyBefore;
+    if (penalty > 0 && view.phase !== 'peek' && !isOver()) toast(`Wrong card: +${penalty}`);
 
-    const key = [view.round, view.phase, view.currentId, view.window?.id, view.power?.stage].join('|');
-    if (key !== selectionKey) {
-      selectionKey = key;
-      selection = emptySelection();
-    }
+    // Put a chosen card back down if the situation it was chosen for has changed.
+    const key = view.currentId === view.you ? `${view.round}|${view.phase}|${view.power?.stage}` : String(view.round);
+    const slots = mySeat().slots;
+    const stale = selection.topId !== view.top?.id
+      || selection.slots.some((slot, i) => slots[slot]?.rev !== selection.revs[i]);
+    if (key !== stepKey || stale || isOver()) selection = emptySelection();
+    stepKey = key;
     redraw();
   }
 
@@ -114,223 +130,131 @@ export function createUI(callbacks) {
     drawStatus(controls);
     drawResults();
     drawLog();
-    $('baku').hidden = isOver();
-    $('baku').disabled = !canCallBaku();
-    updateTimer();
+    $('bottom-bar').hidden = isOver();
+    $('baku').disabled = view.phase !== 'turn' && view.phase !== 'drawn';
   }
 
   const isOver = () => view.phase === 'roundEnd' || view.phase === 'matchEnd';
   const mySeat = () => view.players.find((p) => p.id === view.you);
   const nameOf = (id) => view.players.find((p) => p.id === id)?.name ?? '';
   const cardCount = (player) => player.slots.filter(Boolean).length;
-  const canCallBaku = () => ['turn', 'drawn', 'window'].includes(view.phase) && !view.pendingPower;
 
-  // Works out what the player can do now: the text, the buttons, and which cards respond to taps.
-  // tone is 'act' (your move), 'match' (anyone may react), 'danger' (a mistake costs points) or 'wait'.
+  // Works out what each tap does now. Everything is played by tapping cards: the pile to
+  // draw, the stack to play or throw, your own cards to replace or choose. glow and
+  // theirsGlow list the slots to highlight. The prompt is one short line that only
+  // changes when there is something for this player to do.
   function getControls() {
     const me = mySeat();
     const myTurn = view.currentId === view.you;
-    const who = nameOf(view.currentId);
     const out = {
-      tone: myTurn ? 'act' : 'wait', title: '', prompt: '', buttons: [],
-      mine: [], theirs: [], onMine: null, onTheirs: null, draw: false,
+      prompt: '', buttons: [], glow: [], onMine: null, theirsGlow: [], onTheirs: null, onDeck: null, onStack: null,
     };
 
+    if (isOver()) {
+      out.prompt = resultHeadline();
+      return out;
+    }
     if (view.phase === 'peek') {
-      const waiting = view.players.filter((p) => !p.ready && p.connected).map((p) => p.name);
-      out.title = `Round ${view.round}`;
-      out.tone = me.ready ? 'wait' : 'act';
-      if (me.ready) {
-        out.prompt = `Waiting for ${waiting.join(', ')}.`;
-      } else if (view.me.looking) {
-        out.prompt = 'Memorise your bottom two cards.';
-        out.buttons.push(button('Got it, I am ready', () => act({ type: 'ready' }), 'primary'));
-      } else if (view.me.looks === 0) {
-        out.prompt = 'Look at your bottom two cards. The first look is free.';
-        out.buttons.push(button('Look at my bottom cards', () => act({ type: 'peek' }), 'primary'));
-      } else {
-        out.prompt = 'Ready to play?';
-        out.buttons.push(button('Ready', () => act({ type: 'ready' }), 'primary'));
-        out.buttons.push(button(`Look again (+${PENALTY} points)`, () => act({ type: 'peek' })));
-      }
+      peekControls(out, me);
       return out;
     }
 
-    if (view.phase === 'turn') {
-      out.title = myTurn ? 'Your turn' : `${who}'s turn`;
-      out.prompt = myTurn ? 'Draw a card from the pile.' : `Waiting for ${who} to draw.`;
-      if (myTurn) {
-        out.draw = true;
-        out.buttons.push(button('Draw a card', () => act({ type: 'draw' }), 'primary'));
-      }
-    } else if (view.phase === 'drawn') {
-      if (myTurn) {
-        const power = POWER_HINTS[view.drawn.rank];
-        out.title = `You drew ${cardText(view.drawn)}`;
-        out.prompt = power
-          ? `Play it to ${power}, or tap one of your cards to replace it.`
-          : 'Tap one of your cards to replace it, or play it to the stack.';
-        out.mine = ALL_SLOTS;
-        out.onMine = (slot) => act({ type: 'keep', slot });
-        out.buttons.push(button(power ? 'Play it for its power' : 'Play it to the stack', () => act({ type: 'discard' }), 'primary'));
-      } else {
-        out.title = `${who}'s turn`;
-        out.prompt = `${who} drew a card and is deciding what to do.`;
-      }
-    } else if (view.phase === 'window') {
-      windowControls(out, me);
-    } else if (view.phase === 'power') {
-      powerControls(out, myTurn, who);
-    } else if (isOver()) {
-      out.tone = 'wait';
-      out.title = view.phase === 'matchEnd' ? 'Game over' : 'Round over';
-      out.prompt = resultHeadline();
+    out.prompt = myTurn ? 'Your turn' : `${nameOf(view.currentId)}'s turn`;
+    // Whoever's turn it is, you can choose a card and then tap the stack to throw it.
+    if (view.top) out.onMine = choose;
+    if (selection.slots.length) out.onStack = () => throwCards(selection);
+    else if (lastChance && performance.now() - topSeenAt < LAST_TAP_MS) out.onStack = () => throwCards(lastChance);
+
+    if (myTurn && view.phase === 'turn') {
+      out.onDeck = () => act({ type: 'draw' });
+    } else if (myTurn && view.phase === 'drawn') {
+      out.prompt = 'Keep it or play it';
+      out.glow = ALL_SLOTS;
+      out.onMine = (slot) => act({ type: 'keep', slot });
+      out.onStack = () => act({ type: 'discard' });
+    } else if (myTurn && view.phase === 'power') {
+      powerControls(out);
     }
 
     // Anyone who was away for the start of the round can still take their free look.
-    if (!isOver() && view.me.looking) {
-      out.buttons.push(button('Hide my cards', () => act({ type: 'hide' })));
-    } else if (!isOver() && view.me.looks === 0) {
-      out.buttons.push(button('Look at my bottom cards', () => act({ type: 'peek' })));
-    }
+    if (view.me.looking) out.buttons.push(button('Hide my cards', () => act({ type: 'hide' }), 'primary'));
+    else if (view.me.looks === 0) out.buttons.push(button('Look at my bottom cards', () => act({ type: 'peek' })));
     return out;
   }
 
-  function windowControls(out, me) {
-    const win = view.window;
-    const windowId = win.id;
-    const held = cardCount(me);
-
-    if (selection.claimId !== null) {
-      const claimed = win.claimable.find((c) => c.id === selection.claimId);
-      if (claimed) {
-        claimControls(out, claimed, held, windowId);
-        return;
-      }
-      selection = emptySelection();
-    }
-
-    const card = withArticle(win.rank);
-    if (selection.matching) {
-      out.tone = 'danger';
-      out.title = `Throw away ${card}`;
-      out.prompt = `Tap the card you think is ${card}. If you are wrong, you get +${PENALTY}.`;
-      out.mine = ALL_SLOTS;
-      out.onMine = (slot) => {
-        selection = emptySelection();
-        act({ type: 'match', windowId, slot });
-        redraw();
-      };
-      out.buttons.push(button('Cancel', () => { selection = emptySelection(); redraw(); }));
-      return;
-    }
-
-    // Cards do not respond to taps here until the player says they want to throw one
-    // away. Otherwise a tap meant for something else, such as a power, costs points.
-    const myPower = view.currentId === view.you ? view.pendingPower : null;
-    out.tone = view.me.passed ? 'wait' : 'match';
-    out.title = myPower ? `You played ${card}` : `Anyone have ${card}?`;
-    if (myPower) {
-      out.prompt = view.me.passed
-        ? `Next you can ${POWER_HINTS[myPower]}. Waiting for the others to finish matching.`
-        : `Next you can ${POWER_HINTS[myPower]}. First, anyone can throw away ${card}.`;
-      if (!view.me.passed) {
-        out.buttons.push(button('Use its power', () => act({ type: 'pass', windowId }), 'primary'));
-      }
+  function peekControls(out, me) {
+    if (view.me.looking) {
+      out.prompt = 'Remember these, then tap to hide';
+      out.glow = BOTTOM_SLOTS;
+      out.onMine = () => act({ type: 'ready' });
+    } else if (view.me.looks === 0) {
+      out.prompt = 'Tap your bottom cards to look';
+      out.glow = BOTTOM_SLOTS;
+      out.onMine = (slot) => { if (BOTTOM_SLOTS.includes(slot)) act({ type: 'peek' }); };
     } else {
-      out.prompt = view.me.passed ? 'Waiting for the others.' : 'If you have one, you can throw it away.';
-    }
-    out.buttons.push(button(`Throw away ${card}`, () => {
-      selection = { ...emptySelection(), matching: true };
-      redraw();
-    }));
-    if (held >= 3) {
-      for (const claimable of win.claimable) {
-        out.buttons.push(button(`Claim the ${rankName(claimable.rank)}`, () => {
-          selection = { ...emptySelection(), claimId: claimable.id };
-          redraw();
-        }));
-      }
-    }
-    if (!view.me.passed && !myPower) {
-      out.buttons.push(button('Pass', () => act({ type: 'pass', windowId }), 'primary'));
+      const waiting = view.players.filter((p) => !p.ready && p.connected).map((p) => p.name);
+      out.prompt = me.ready ? `Waiting for ${waiting.join(', ')}` : 'Ready?';
+      if (!me.ready) out.buttons.push(button('Ready', () => act({ type: 'ready' }), 'primary'));
+      out.buttons.push(button(`Look again (+${PENALTY})`, () => act({ type: 'peek' })));
     }
   }
 
-  function claimControls(out, claimed, held, windowId) {
-    const needed = held === 4 ? 2 : 1;
-    const name = rankName(claimed.rank);
-    const { slots } = selection;
-    const submit = (placeSlot) => {
-      act({ type: 'claim', windowId, cardId: claimed.id, slots, placeSlot });
-      selection = emptySelection();
-      redraw();
-    };
-
-    out.tone = 'danger';
-    out.title = `Claim the ${name}`;
-    out.mine = ALL_SLOTS;
-    out.onMine = (slot) => {
-      const chosen = slots.includes(slot) ? slots.filter((s) => s !== slot) : [...slots, slot].slice(-needed);
-      selection = { ...selection, slots: chosen };
-      redraw();
-    };
-    if (slots.length < needed) {
-      out.prompt = needed === 2
-        ? `Tap two of your cards that add up to 9. A wrong claim costs +${PENALTY}.`
-        : `Tap your 9. A wrong claim costs +${PENALTY}.`;
-    } else if (needed === 2) {
-      out.prompt = `Where should the ${name} go?`;
-      for (const slot of slots) {
-        out.buttons.push(button(`Put it ${SLOT_NAMES[slot]}`, () => submit(slot), 'primary'));
-      }
-    } else {
-      out.prompt = `Swap this card for the ${name}? It must be a 9.`;
-      out.buttons.push(button('Claim it', () => submit(slots[0]), 'primary'));
-    }
-    out.buttons.push(button('Cancel', () => { selection = emptySelection(); redraw(); }));
+  function choose(slot) {
+    if (performance.now() - topSeenAt < REACTION_MS) return;
+    const me = mySeat();
+    // Only a claim uses two cards: an Ace or Joker on top, and a full hand.
+    const most = isNegative(view.top) && cardCount(me) === 4 ? 2 : 1;
+    const slots = selection.slots.includes(slot)
+      ? selection.slots.filter((s) => s !== slot)
+      : [...selection.slots, slot].slice(-most);
+    selection = { topId: view.top.id, slots, revs: slots.map((s) => me.slots[s].rev) };
+    redraw();
   }
 
-  function powerControls(out, myTurn, who) {
+  function throwCards(chosen) {
+    selection = emptySelection();
+    lastChance = null;
+    act({ type: 'throw', ...chosen });
+    redraw();
+  }
+
+  function powerControls(out) {
     const { type, stage } = view.power;
-    out.title = myTurn ? `Use your ${rankName(type)}` : `${who}'s turn`;
-    if (!myTurn) {
-      out.prompt = `${who} is using ${withArticle(type)}.`;
-      return;
-    }
+    const done = (swap) => act({ type: 'powerDone', swap });
     if (stage === 'look') {
       if (type === 'Q') {
-        out.prompt = 'Compare the two cards. Do you want to swap them?';
-        out.buttons.push(button('Swap them', () => act({ type: 'powerDone', swap: true }), 'primary'));
-        out.buttons.push(button('Leave them', () => act({ type: 'powerDone', swap: false })));
+        out.prompt = 'Swap them?';
+        out.buttons.push(button('Swap', () => done(true), 'primary'), button('Leave', () => done(false)));
       } else {
-        out.prompt = 'Memorise the card.';
-        out.buttons.push(button('Done', () => act({ type: 'powerDone' }), 'primary'));
+        out.prompt = 'Remember it';
+        out.buttons.push(button('Done', () => done(false), 'primary'));
+        if (type === '7') out.onMine = () => done(false);
+        else out.onTheirs = () => done(false);
       }
       return;
     }
 
     if (type === '7') {
-      out.prompt = 'Tap one of your top cards to look at it.';
-      out.mine = TOP_SLOTS;
-      out.onMine = (slot) => act({ type: 'power', slot });
+      out.prompt = 'Look at one of your top cards';
+      out.glow = TOP_SLOTS;
+      out.onMine = (slot) => (TOP_SLOTS.includes(slot) ? act({ type: 'power', slot }) : choose(slot));
     } else if (type === '8') {
-      out.prompt = "Tap another player's top card to look at it.";
-      out.theirs = TOP_SLOTS;
+      out.prompt = "Look at someone's top card";
+      out.theirsGlow = TOP_SLOTS;
       out.onTheirs = (targetId, slot) => act({ type: 'power', targetId, slot });
     } else {
-      const purpose = type === 'J' ? 'swap without looking' : 'compare';
-      out.mine = TOP_SLOTS;
-      out.onMine = (slot) => { selection = { ...selection, slots: [slot] }; redraw(); };
-      if (selection.slots.length === 0) {
-        out.prompt = `First tap one of your top cards to ${purpose}.`;
+      const verb = type === 'J' ? 'Blind swap' : 'Compare';
+      const [mySlot] = selection.slots;
+      if (TOP_SLOTS.includes(mySlot)) {
+        out.prompt = `${verb}: now someone else's top card`;
+        out.theirsGlow = TOP_SLOTS;
+        out.onTheirs = (targetId, slot) => act({ type: 'power', mySlot, targetId, slot });
       } else {
-        out.prompt = "Now tap another player's top card.";
-        out.theirs = TOP_SLOTS;
-        out.onTheirs = (targetId, slot) => act({ type: 'power', mySlot: selection.slots[0], targetId, slot });
+        out.prompt = `${verb}: pick your top card`;
+        out.glow = TOP_SLOTS;
       }
     }
-    out.buttons.push(button("Don't use it", () => act({ type: 'powerSkip' })));
+    out.buttons.push(button('Skip', () => act({ type: 'powerSkip' })));
   }
 
   // Seats and their card buttons are created once and then updated in place, so a
@@ -381,54 +305,57 @@ export function createUI(callbacks) {
     seat.root.classList.toggle('is-away', !player.connected);
     seat.name.textContent = isMe ? `${player.name} (you)` : player.name;
     const info = [`${player.total} pts`];
-    if (player.penalty && !isOver()) info.push(`+${player.penalty}${isMe ? ' this round' : ''}`);
+    if (player.penalty && !isOver()) info.push(`+${player.penalty}`);
     if (!player.connected) info.push('away');
     else if (view.phase === 'peek' && player.ready) info.push('ready');
     seat.info.textContent = info.join(' \u00b7 ');
 
-    const active = isMe ? controls.mine : controls.theirs;
+    const glow = isMe ? controls.glow : controls.theirsGlow;
+    const canTap = Boolean(isMe ? controls.onMine : controls.onTheirs);
     player.slots.forEach((slotInfo, slot) => {
       const node = seat.cards[slot];
-      const tappable = Boolean(slotInfo) && active.includes(slot);
+      const tappable = Boolean(slotInfo) && canTap && (isMe || TOP_SLOTS.includes(slot));
       const classes = ['card'];
       if (!slotInfo) classes.push('card-empty');
       else if (!slotInfo.card) classes.push('card-back');
-      if (tappable) classes.push('is-active');
+      if (slotInfo && glow.includes(slot)) classes.push('is-active');
       if (isMe && selection.slots.includes(slot)) classes.push('is-selected');
       if (slotInfo?.mark) classes.push(`mark-${slotInfo.mark}`);
       drawFace(node, slotInfo?.card ?? null, classes);
       node.disabled = !tappable;
       const content = !slotInfo ? 'empty' : slotInfo.card ? cardText(slotInfo.card) : 'face down';
       node.setAttribute('aria-label', `${isMe ? 'Your' : `${player.name}'s`} ${SLOT_NAMES[slot]} card, ${content}`);
+      node.setAttribute('aria-pressed', String(isMe && selection.slots.includes(slot)));
     });
   }
 
   function onCardTap(playerId, slot) {
     if (!view) return;
     const controls = getControls();
-    if (playerId === view.you) {
-      if (controls.mine.includes(slot)) controls.onMine(slot);
-    } else if (controls.theirs.includes(slot)) {
-      controls.onTheirs(playerId, slot);
-    }
+    if (playerId === view.you) controls.onMine?.(slot);
+    else controls.onTheirs?.(playerId, slot);
   }
 
-  function drawCentre(controls) {
-    $('deck').disabled = !controls.draw;
-    $('deck').classList.toggle('is-active', controls.draw);
+  function drawCentre({ onDeck, onStack }) {
+    $('deck').disabled = !onDeck;
+    $('deck').classList.toggle('is-active', Boolean(onDeck));
     $('deck-count').textContent = `${view.deckCount} left`;
-    drawFace($('stack'), view.stackTop, ['card', 'stack', ...(view.stackTop ? [] : ['card-empty'])]);
-    $('stack-label').textContent = 'Stack';
-    $('stack').parentElement.classList.toggle('is-open', Boolean(view.window));
+
+    drawFace($('stack'), view.stackTop, [
+      'card', 'stack', ...(view.stackTop ? [] : ['card-empty']), ...(onStack ? ['is-active'] : []),
+    ]);
+    $('stack').disabled = !onStack;
+    $('stack').setAttribute('aria-label', `Stack, ${view.stackTop ? `${cardText(view.stackTop)} on top` : 'empty'}`);
+    $('stack-label').textContent = selection.slots.length ? 'Throw here' : 'Stack';
+
     $('drawn-pile').classList.toggle('is-visible', view.hasDrawn);
     drawFace($('drawn'), view.drawn, ['card', ...(view.drawn ? [] : ['card-back'])]);
-    $('drawn-label').textContent = view.currentId === view.you ? 'You drew' : 'Drawn';
+    $('drawn-label').textContent = view.drawn ? POWER_LABELS[view.drawn.rank] ?? 'You drew' : 'Drawn';
   }
 
-  function drawStatus({ tone, title, prompt, buttons }) {
-    $('status').dataset.tone = tone;
-    if ($('prompt-title').textContent !== title) $('prompt-title').textContent = title;
+  function drawStatus({ prompt, buttons }) {
     if ($('prompt').textContent !== prompt) $('prompt').textContent = prompt;
+    $('prompt').classList.toggle('is-mine', view.currentId === view.you);
     buttonHandlers = buttons.map((b) => b.onClick);
     const signature = JSON.stringify(buttons.map((b) => [b.label, b.kind]));
     if (signature === actionsSignature) return;
@@ -526,22 +453,8 @@ export function createUI(callbacks) {
     const newest = String(view.log.at(-1)?.seq ?? '');
     if ($('log').dataset.newest === newest) return;
     $('log').dataset.newest = newest;
-    $('latest').textContent = view.log.at(-1)?.text ?? '';
     $('log').replaceChildren(...[...view.log].reverse().map((entry) => el('li', {}, entry.text)));
   }
-
-  function updateTimer() {
-    let left = null;
-    let total = 1;
-    if (view?.window) [left, total] = [view.window.leftMs, view.config.windowMs];
-    else if (view?.me?.looking) [left, total] = [view.me.lookLeftMs, START_LOOK_MS];
-    else if (view?.power?.leftMs != null) [left, total] = [view.power.leftMs, POWER_LOOK_MS];
-    $('timer').classList.toggle('is-visible', left !== null);
-    if (left === null) return;
-    const remaining = Math.max(0, left - (performance.now() - receivedAt));
-    $('timer-bar').style.width = `${Math.min(100, (remaining / total) * 100)}%`;
-  }
-  setInterval(updateTimer, 100);
 
   // -------------------------------------------------------------- wiring
 
@@ -560,14 +473,14 @@ export function createUI(callbacks) {
   $('start').addEventListener('click', () => callbacks.onStart());
   $('leave').addEventListener('click', () => callbacks.onLeave());
   $('copy-link').addEventListener('click', () => callbacks.onCopyLink());
-  for (const id of ['cfg-rounds', 'cfg-jokers', 'cfg-window']) {
+  for (const id of ['cfg-rounds', 'cfg-jokers']) {
     $(id).addEventListener('change', () => callbacks.onConfig({
       rounds: $('cfg-rounds').value,
       jokers: $('cfg-jokers').value,
-      windowMs: Number($('cfg-window').value) * 1000,
     }));
   }
-  $('deck').addEventListener('click', () => act({ type: 'draw' }));
+  $('deck').addEventListener('click', () => { if (view) getControls().onDeck?.(); });
+  $('stack').addEventListener('click', () => { if (view) getControls().onStack?.(); });
   $('rules-open').addEventListener('click', () => $('rules').showModal());
   $('baku').addEventListener('click', () => {
     const early = view.lapsDone < 2 ? 'Fewer than 2 full rounds of turns have been played. ' : '';
@@ -585,15 +498,11 @@ export function createUI(callbacks) {
 
 // ---------------------------------------------------------------- helpers
 
-const POWER_HINTS = {
-  7: 'look at one of your top cards',
-  8: "look at another player's top card",
-  J: 'swap top cards without looking',
-  Q: 'compare and swap top cards',
-};
+// Shown under the drawn card. The power only happens if the card is played, not kept.
+const POWER_LABELS = { 7: 'See your own', 8: "See another's", J: 'Blind swap', Q: 'Compare' };
 
 function emptySelection() {
-  return { matching: false, claimId: null, slots: [] };
+  return { topId: undefined, slots: [], revs: [] };
 }
 
 function withArticle(rank) {
@@ -629,7 +538,7 @@ function drawFace(node, card, classes) {
     el('span', { class: 'corner corner-end' }, corner),
   );
   if (!matchMedia('(prefers-reduced-motion: reduce)').matches) {
-    node.animate([{ transform: 'rotateY(90deg)' }, { transform: 'none' }], { duration: 220, easing: 'ease-out' });
+    node.animate([{ transform: 'rotateY(90deg)' }, { transform: 'none' }], { duration: 140, easing: 'ease-out' });
   }
 }
 

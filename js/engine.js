@@ -20,12 +20,14 @@ export const FAILED_BAKU_PENALTY = 20;
 export const TIE_PENALTY = 10;
 export const CLAIM_SUM = 9;
 
-export const START_LOOK_MS = 10000;
-export const POWER_LOOK_MS = 8000;
 export const REVEAL_MS = 4000;
 export const DISCONNECT_GRACE_MS = 10000;
+// A throw still counts if it reaches the host this soon after its target was covered,
+// so that a slow connection does not cost anyone a card they threw in time. It allows for
+// the trip there and back plus the last-moment taps that ui.js accepts (LAST_TAP_MS).
+export const LATE_MS = 600;
 
-export const DEFAULT_CONFIG = { jokers: 2, windowMs: 8000, rounds: 5 };
+export const DEFAULT_CONFIG = { jokers: 2, rounds: 5 };
 
 const SLOT_NAMES = ['top left', 'top right', 'bottom left', 'bottom right'];
 const LOG_LIMIT = 40;
@@ -79,7 +81,6 @@ export function normaliseConfig(config = {}) {
   };
   return {
     jokers: clamp(config.jokers, 2, 3, DEFAULT_CONFIG.jokers),
-    windowMs: clamp(config.windowMs, 2000, 20000, DEFAULT_CONFIG.windowMs),
     rounds: clamp(config.rounds, 1, 20, DEFAULT_CONFIG.rounds),
   };
 }
@@ -95,7 +96,7 @@ export function createGame({ players, hostId, config }, env = {}) {
     hostId: hostId ?? players[0].id,
     players: players.map(({ id, name }) => ({
       id, name, connected: true, disconnectedAt: null, total: 0,
-      slots: [null, null, null, null], penalty: 0, looks: 0, lookUntil: null, ready: false,
+      slots: [null, null, null, null], revs: [0, 0, 0, 0], penalty: 0, looks: 0, looking: false, ready: false,
     })),
     round: 0,
     starterIndex: -1,
@@ -114,7 +115,8 @@ function startRound(state, env) {
   for (const player of state.players) {
     player.slots = deck.slice(0, 4);
     deck = deck.slice(4);
-    Object.assign(player, { penalty: 0, looks: 0, lookUntil: null, ready: false });
+    player.revs = player.revs.map((rev) => rev + 1);
+    Object.assign(player, { penalty: 0, looks: 0, looking: false, ready: false });
   }
   Object.assign(state, {
     phase: 'peek',
@@ -123,9 +125,9 @@ function startRound(state, env) {
     turnIndex: state.starterIndex,
     turnsTaken: 0,
     drawn: null,
-    window: null,
-    windowSeq: state.windowSeq ?? 0,
-    pendingPower: null,
+    top: null, // the card everyone can throw at: { id, cardId, rank }
+    prevTop: null,
+    topSeq: state.topSeq ?? 0,
     power: null,
     marks: [],
     results: null,
@@ -150,10 +152,10 @@ export function applyAction(state, playerId, action, env = {}) {
   }
 }
 
-// Moves the clock on: closes windows, hides cards, skips absent players.
-// Returns the same object when nothing changed.
+// Housekeeping that depends on the clock: ends reveals and skips absent players.
+// Nobody who is present is ever timed. Returns the same object when nothing changed.
 export function tick(state, env = {}) {
-  const { now, rng } = withDefaults(env);
+  const { now } = withDefaults(env);
   const next = structuredClone(state);
   let changed = false;
 
@@ -161,25 +163,10 @@ export function tick(state, env = {}) {
     next.marks = next.marks.filter((m) => m.until > now);
     changed = true;
   }
-  for (const player of next.players) {
-    if (player.lookUntil !== null && player.lookUntil <= now) {
-      player.lookUntil = null;
-      changed = true;
-    }
-  }
-
   if (next.phase === 'peek') {
     changed = beginTurnsIfReady(next, now) || changed;
-  } else if (next.phase === 'window') {
-    if (next.window.endsAt <= now || everyonePassed(next)) {
-      closeWindow(next);
-      changed = true;
-    }
-  } else if (next.phase === 'power' && next.power.lookUntil !== null && next.power.lookUntil <= now) {
-    endPower(next);
-    changed = true;
-  } else if (['turn', 'drawn', 'power'].includes(next.phase) && isAway(currentPlayer(next), now)) {
-    skipAwayPlayer(next, { now, rng });
+  } else if (isRoundLive(next) && isAway(currentPlayer(next), now)) {
+    skipAwayPlayer(next, now);
     changed = true;
   }
   return changed ? next : state;
@@ -201,18 +188,13 @@ export function viewFor(state, playerId, now = Date.now()) {
   const finished = state.phase === 'roundEnd' || state.phase === 'matchEnd';
   const viewer = state.players.find((p) => p.id === playerId);
   const current = currentPlayer(state);
-  const { power, window: win } = state;
+  const { power, top } = state;
   const isPowerUser = Boolean(power) && power.playerId === playerId;
-  // Checked here as well as in tick(), so nothing is shown past its time.
-  const isLooking = (player) => player.lookUntil !== null && player.lookUntil > now;
 
   const canSee = (owner, slot) => {
     if (finished) return true;
-    if (owner.id === playerId && isLooking(owner) && BOTTOM_SLOTS.includes(slot)) return true;
-    if (isPowerUser && power.stage === 'look' && (power.lookUntil === null || power.lookUntil > now)) {
-      return power.seen.some((s) => s.playerId === owner.id && s.slot === slot);
-    }
-    return false;
+    if (owner.id === playerId && owner.looking && BOTTOM_SLOTS.includes(slot)) return true;
+    return isPowerUser && power.seen.some((s) => s.playerId === owner.id && s.slot === slot);
   };
 
   return {
@@ -234,35 +216,22 @@ export function viewFor(state, playerId, now = Date.now()) {
         if (!card) return null;
         const mark = state.marks.find((m) => m.playerId === p.id && m.slot === slot && m.cardId === card.id && m.until > now);
         const shown = canSee(p, slot) || mark?.revealed;
-        return { card: shown ? publicCard(card) : null, mark: mark?.kind ?? null };
+        // rev changes whenever the card here does, so a throw can say which card it meant.
+        return { card: shown ? publicCard(card) : null, mark: mark?.kind ?? null, rev: p.revs[slot] };
       }),
     })),
-    me: viewer
-      ? {
-          looks: viewer.looks,
-          looking: isLooking(viewer),
-          lookLeftMs: isLooking(viewer) ? viewer.lookUntil - now : null,
-          passed: Boolean(win?.passed.includes(playerId)),
-        }
-      : null,
+    me: viewer ? { looks: viewer.looks, looking: viewer.looking } : null,
     deckCount: state.deck.length,
     stackCount: state.stack.length,
     stackTop: state.stack.length ? publicCard(state.stack.at(-1)) : null,
     hasDrawn: state.drawn !== null,
     drawn: state.drawn && current.id === playerId ? publicCard(state.drawn) : null,
-    window: win && {
-      id: win.id,
-      rank: win.rank,
-      leftMs: Math.max(0, win.endsAt - now),
-      claimable: state.stack.filter((c) => win.claimable.includes(c.id)).map(publicCard),
-    },
-    pendingPower: state.pendingPower,
+    top: top && { id: top.id, rank: top.rank },
     power: power && {
       type: power.type,
       playerId: power.playerId,
       stage: power.stage,
-      leftMs: power.lookUntil !== null ? Math.max(0, power.lookUntil - now) : null,
-      seen: isPowerUser ? power.seen.map((s) => ({ ...s })) : [],
+      seen: isPowerUser ? power.seen.map(({ playerId: id, slot }) => ({ playerId: id, slot })) : [],
     },
     results: state.results && structuredClone(state.results),
     history: structuredClone(state.history),
@@ -275,28 +244,28 @@ export function viewFor(state, playerId, now = Date.now()) {
 const ACTIONS = {
   // Start-of-round look at the bottom row. Free once, +5 for each further look.
   // Someone who was away during the deal can still take their first look later.
-  peek(state, player, _action, env) {
+  peek(state, player) {
     require(state.phase === 'peek' || (player.looks === 0 && isRoundLive(state)),
       'You can only look at your bottom cards at the start of a round.');
-    require(player.lookUntil === null, 'You are already looking.');
+    require(!player.looking, 'You are already looking.');
     if (player.looks > 0) {
       player.penalty += PENALTY;
       player.ready = false;
       addLog(state, `${player.name} looked at their bottom cards again (+${PENALTY}).`);
     }
     player.looks += 1;
-    player.lookUntil = env.now + START_LOOK_MS;
+    player.looking = true;
   },
 
   hide(_state, player) {
-    player.lookUntil = null;
+    player.looking = false;
   },
 
   ready(state, player, _action, env) {
     require(state.phase === 'peek', 'The round has already started.');
     require(player.looks > 0, 'Look at your bottom cards first.');
     player.ready = true;
-    player.lookUntil = null;
+    player.looking = false;
     beginTurnsIfReady(state, env.now);
   },
 
@@ -312,82 +281,70 @@ const ACTIONS = {
   keep(state, player, { slot }, env) {
     requireTurn(state, player, 'drawn');
     const replaced = requireCard(player, slot);
-    player.slots[slot] = state.drawn;
+    setSlot(player, slot, state.drawn);
     state.drawn = null;
     addMark(state, player, slot, 'placed', env.now);
     addLog(state, `${player.name} kept the card (${SLOT_NAMES[slot]}) and played ${describe(replaced)}.`);
     playToStack(state, replaced, env.now);
+    nextTurn(state);
   },
 
   discard(state, player, _action, env) {
     requireTurn(state, player, 'drawn');
     const card = state.drawn;
     state.drawn = null;
-    if (POWER_RANKS.includes(card.rank)) state.pendingPower = card.rank;
     addLog(state, `${player.name} played ${describe(card)} from the pile.`);
     playToStack(state, card, env.now);
+    if (POWER_RANKS.includes(card.rank)) startPower(state, card.rank);
+    else nextTurn(state);
   },
 
-  match(state, player, { windowId, slot }, env) {
-    const win = requireWindow(state, windowId);
-    const card = requireCard(player, slot);
-    if (card.rank !== win.rank) {
-      player.penalty += PENALTY;
-      addMark(state, player, slot, 'wrong', env.now, true);
-      // The log outlasts the reveal, so it must not name the card: remembering is the game.
-      addLog(state, `${player.name} tried to match with the wrong card (+${PENALTY}).`);
-      return;
-    }
-    player.slots[slot] = null;
-    state.stack.push(card);
-    addLog(state, `${player.name} matched with ${describe(card)}.`);
-    if (cardCount(player) === 0) {
-      endRound(state, player, true);
-      return;
-    }
-    if (isNegative(card)) {
-      // A newly discarded Ace or Joker gets its own full claim window.
-      win.claimable.push(card.id);
-      win.endsAt = env.now + state.config.windowMs;
-      win.passed = [];
-    }
-  },
-
-  // slots: the cards to give up (two with a 4-card hand, one with a 3-card hand).
-  // placeSlot: which of those places the claimed card goes to.
-  claim(state, player, { windowId, cardId, slots, placeSlot }, env) {
-    const win = requireWindow(state, windowId);
-    require(win.claimable.includes(cardId), 'That card has already been claimed.');
-    const held = cardCount(player);
-    require(held === 4 || held === 3, 'You need 3 or 4 cards to make a claim.');
-    const needed = held === 4 ? 2 : 1;
-    require(Array.isArray(slots) && slots.length === needed && new Set(slots).size === needed,
-      needed === 2 ? 'Choose two cards that add up to 9.' : 'Choose a single 9.');
+  // Throws cards at the top of the stack. Anyone can, at any time, until it is covered.
+  // One card: it must have the same number as the top card. If the top card is an Ace or
+  // Joker, cards worth 9 claim it instead: two from a hand of 4, or one from a hand of 3.
+  // The claimed card goes to the first slot given; the last card given ends up on top.
+  // topId and revs say which cards the player was looking at, so that a throw overtaken
+  // by someone else's move is refused rather than penalised.
+  throw(state, player, { topId, slots, revs }, env) {
+    const target = findTarget(state, topId, env.now);
+    require(Array.isArray(slots) && (slots.length === 1 || slots.length === 2) && new Set(slots).size === slots.length,
+      'Choose a card to throw.');
     const given = slots.map((slot) => requireCard(player, slot));
-    require(slots.includes(placeSlot), 'Choose which place the claimed card goes to.');
+    require(slots.every((slot, i) => revs?.[i] === undefined || revs[i] === player.revs[slot]),
+      'That card has just been swapped.');
+
+    if (given.length === 1 && given[0].rank === target.rank) {
+      matchTop(state, player, slots[0], target);
+      return;
+    }
+
+    const held = cardCount(player);
+    const canClaim = isNegative(target) && ((held === 4 && given.length === 2) || (held === 3 && given.length === 1));
+    require(given.length === 1 || canClaim, 'Throw one card at a time.');
+    const index = state.stack.findIndex((card) => card.id === target.cardId);
+    require(!canClaim || index >= 0, 'Someone else claimed it first.');
 
     const sum = given.reduce((total, card) => total + cardValue(card), 0);
-    if (sum !== CLAIM_SUM) {
+    if (!canClaim || sum !== CLAIM_SUM) {
       player.penalty += PENALTY;
       for (const slot of slots) addMark(state, player, slot, 'wrong', env.now, true);
-      addLog(state, `${player.name} made a wrong claim (+${PENALTY}).`);
+      // The log outlasts the reveal, so it must not name the card: remembering is the game.
+      addLog(state, `${player.name} threw the wrong card${given.length > 1 ? 's' : ''} (+${PENALTY}).`);
       return;
     }
 
-    const index = state.stack.findIndex((c) => c.id === cardId);
     const [claimed] = state.stack.splice(index, 1);
-    win.claimable = win.claimable.filter((id) => id !== cardId);
-    for (const slot of slots) player.slots[slot] = null;
-    player.slots[placeSlot] = claimed;
-    state.stack.push(...given);
-    addMark(state, player, placeSlot, 'placed', env.now);
+    for (const slot of slots) setSlot(player, slot, null);
+    setSlot(player, slots[0], claimed);
+    addMark(state, player, slots[0], 'placed', env.now);
     addLog(state, `${player.name} claimed ${describe(claimed)} with ${given.map(describe).join(' and ')}.`);
-  },
-
-  pass(state, player, { windowId }) {
-    const win = requireWindow(state, windowId);
-    if (!win.passed.includes(player.id)) win.passed.push(player.id);
-    if (everyonePassed(state)) closeWindow(state);
+    if (target.late) {
+      state.stack.splice(-1, 0, ...given);
+    } else {
+      state.stack.push(...given);
+      setTop(state, given.at(-1), env.now);
+    }
+    settlePower(state);
   },
 
   // 7: { slot }   8: { targetId, slot }   J and Q: { mySlot, targetId, slot }
@@ -398,7 +355,7 @@ const ACTIONS = {
 
     if (power.type === '7') {
       requireTopCard(player, slot);
-      lookAt(state, [{ playerId: player.id, slot }], env.now + POWER_LOOK_MS);
+      lookAt(state, [player, slot]);
       addMark(state, player, slot, 'looked', env.now);
       addLog(state, `${player.name} looked at their own ${SLOT_NAMES[slot]} card.`);
       return;
@@ -409,7 +366,7 @@ const ACTIONS = {
     const theirs = requireTopCard(target, slot);
 
     if (power.type === '8') {
-      lookAt(state, [{ playerId: target.id, slot }], env.now + POWER_LOOK_MS);
+      lookAt(state, [target, slot]);
       addMark(state, target, slot, 'looked', env.now);
       addLog(state, `${player.name} looked at ${target.name}'s ${SLOT_NAMES[slot]} card.`);
       return;
@@ -421,7 +378,7 @@ const ACTIONS = {
       endPower(state);
       return;
     }
-    lookAt(state, [{ playerId: player.id, slot: mySlot }, { playerId: target.id, slot }], null);
+    lookAt(state, [player, mySlot], [target, slot]);
     addLog(state, `${player.name} is comparing their ${SLOT_NAMES[mySlot]} card with ${target.name}'s ${SLOT_NAMES[slot]} card.`);
   },
 
@@ -450,9 +407,8 @@ const ACTIONS = {
   },
 
   baku(state, player) {
-    require(isRoundLive(state) && state.phase !== 'peek', 'You cannot call Baku right now.');
-    require(state.phase !== 'power' && state.pendingPower === null,
-      'Wait until the power card has been resolved.');
+    require(state.phase !== 'power', 'Wait until the power card has been used.');
+    require(state.phase === 'turn' || state.phase === 'drawn', 'You cannot call Baku right now.');
     endRound(state, player, false);
   },
 
@@ -496,32 +452,57 @@ function beginTurnsIfReady(state, now) {
 
 function playToStack(state, card, now) {
   state.stack.push(card);
-  state.windowSeq += 1;
-  state.window = {
-    id: state.windowSeq,
-    rank: card.rank,
-    endsAt: now + state.config.windowMs,
-    claimable: isNegative(card) ? [card.id] : [],
-    passed: [],
-  };
-  state.phase = 'window';
+  setTop(state, card, now);
 }
 
-function everyonePassed(state) {
-  return state.players.every((p) => !p.connected || state.window.passed.includes(p.id));
+// Everyone's throws are aimed at a top card by id. The one before it is remembered for a
+// moment, for throws that were already on their way when it was covered.
+function setTop(state, card, now) {
+  state.prevTop = state.top && { ...state.top, endedAt: now };
+  state.topSeq += 1;
+  state.top = { id: state.topSeq, cardId: card.id, rank: card.rank };
 }
 
-function closeWindow(state) {
-  state.window = null;
-  const type = state.pendingPower;
-  state.pendingPower = null;
-  if (type && powerIsUsable(state, type)) {
-    state.phase = 'power';
-    state.power = { type, playerId: currentPlayer(state).id, stage: 'choose', seen: [], lookUntil: null };
+function findTarget(state, topId, now) {
+  const { top, prevTop } = state;
+  require(isRoundLive(state) && top, 'There is nothing to match yet.');
+  if (topId === top.id) return { ...top, late: false };
+  require(prevTop && topId === prevTop.id && now - prevTop.endedAt <= LATE_MS, 'Too late, the top card has changed.');
+  return { ...prevTop, late: true };
+}
+
+function matchTop(state, player, slot, target) {
+  const card = player.slots[slot];
+  setSlot(player, slot, null);
+  if (target.late) {
+    state.stack.splice(-1, 0, card); // slides in under the card that covered its target
+  } else {
+    state.stack.push(card);
+    state.top.cardId = card.id; // same number, so the same id: others can still match it
+  }
+  addLog(state, `${player.name} matched with ${describe(card)}.`);
+  if (cardCount(player) === 0) endRound(state, player, true);
+  else settlePower(state);
+}
+
+function startPower(state, type) {
+  if (!powerIsUsable(state, type)) {
+    addLog(state, `There are no top cards to use the ${rankName(type)} on.`);
+    nextTurn(state);
     return;
   }
-  if (type) addLog(state, `There are no top cards to use the ${rankName(type)} on.`);
-  nextTurn(state);
+  state.phase = 'power';
+  state.power = { type, playerId: currentPlayer(state).id, stage: 'choose', seen: [] };
+}
+
+// Throws can happen while a power is in use. If one takes away a card the power needs, the power ends.
+function settlePower(state) {
+  if (state.phase !== 'power') return;
+  const { type, stage, seen } = state.power;
+  const intact = stage === 'choose'
+    ? powerIsUsable(state, type)
+    : seen.every((s) => state.players.find((p) => p.id === s.playerId).slots[s.slot]?.id === s.cardId);
+  if (!intact) endPower(state);
 }
 
 function powerIsUsable(state, type) {
@@ -533,13 +514,14 @@ function powerIsUsable(state, type) {
   return hasTop(user) && othersHaveTop;
 }
 
-function lookAt(state, seen, until) {
-  Object.assign(state.power, { stage: 'look', seen, lookUntil: until });
+function lookAt(state, ...places) {
+  state.power.stage = 'look';
+  state.power.seen = places.map(([owner, slot]) => ({ playerId: owner.id, slot, cardId: owner.slots[slot].id }));
 }
 
 function swapCards(state, player, mySlot, mine, target, slot, theirs, now) {
-  player.slots[mySlot] = theirs;
-  target.slots[slot] = mine;
+  setSlot(player, mySlot, theirs);
+  setSlot(target, slot, mine);
   addMark(state, player, mySlot, 'swapped', now);
   addMark(state, target, slot, 'swapped', now);
   addLog(state, `${player.name} swapped their ${SLOT_NAMES[mySlot]} card with ${target.name}'s ${SLOT_NAMES[slot]} card.`);
@@ -556,18 +538,14 @@ function nextTurn(state) {
   state.phase = 'turn';
 }
 
-function skipAwayPlayer(state, env) {
-  const player = currentPlayer(state);
-  addLog(state, `${player.name} is away, so their turn was skipped.`);
+function skipAwayPlayer(state, now) {
+  addLog(state, `${currentPlayer(state).name} is away, so their turn was skipped.`);
   if (state.phase === 'drawn') {
-    const card = state.drawn;
+    playToStack(state, state.drawn, now);
     state.drawn = null;
-    playToStack(state, card, env.now);
-  } else if (state.phase === 'power') {
-    endPower(state);
-  } else {
-    nextTurn(state);
   }
+  state.power = null;
+  nextTurn(state);
 }
 
 function reshuffleStack(state, rng) {
@@ -580,8 +558,8 @@ function reshuffleStack(state, rng) {
 
 function endRound(state, caller, auto) {
   if (state.drawn) state.stack.push(state.drawn);
-  Object.assign(state, { drawn: null, window: null, pendingPower: null, power: null, marks: [] });
-  for (const p of state.players) p.lookUntil = null;
+  Object.assign(state, { drawn: null, power: null, marks: [] });
+  for (const p of state.players) p.looking = false;
 
   const rows = state.players.map((p) => {
     const cardPoints = p.slots.reduce((sum, card) => sum + (card ? cardValue(card) : 0), 0);
@@ -634,11 +612,6 @@ function requireHost(state, player) {
   require(player.id === state.hostId, 'Only the host can do that.');
 }
 
-function requireWindow(state, windowId) {
-  require(state.phase === 'window' && state.window.id === windowId, 'Too late, that chance has passed.');
-  return state.window;
-}
-
 function requireCard(player, slot) {
   require(Number.isInteger(slot) && slot >= 0 && slot < 4 && player.slots[slot], 'There is no card there.');
   return player.slots[slot];
@@ -659,6 +632,11 @@ function isAway(player, now) {
 
 function currentPlayer(state) {
   return state.players[state.turnIndex];
+}
+
+function setSlot(player, slot, card) {
+  player.slots[slot] = card;
+  player.revs[slot] += 1;
 }
 
 function cardCount(player) {
