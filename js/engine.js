@@ -25,7 +25,7 @@ export const POWER_LOOK_MS = 8000;
 export const REVEAL_MS = 4000;
 export const DISCONNECT_GRACE_MS = 10000;
 
-export const DEFAULT_CONFIG = { jokers: 2, windowMs: 5000, rounds: 5 };
+export const DEFAULT_CONFIG = { jokers: 2, windowMs: 8000, rounds: 5 };
 
 const SLOT_NAMES = ['top left', 'top right', 'bottom left', 'bottom right'];
 const LOG_LIMIT = 40;
@@ -334,7 +334,8 @@ const ACTIONS = {
     if (card.rank !== win.rank) {
       player.penalty += PENALTY;
       addMark(state, player, slot, 'wrong', env.now, true);
-      addLog(state, `${player.name} tried to match with ${describe(card)}: wrong card (+${PENALTY}).`);
+      // The log outlasts the reveal, so it must not name the card: remembering is the game.
+      addLog(state, `${player.name} tried to match with the wrong card (+${PENALTY}).`);
       return;
     }
     player.slots[slot] = null;
@@ -369,7 +370,7 @@ const ACTIONS = {
     if (sum !== CLAIM_SUM) {
       player.penalty += PENALTY;
       for (const slot of slots) addMark(state, player, slot, 'wrong', env.now, true);
-      addLog(state, `${player.name} made a wrong claim with ${given.map(describe).join(' and ')} (+${PENALTY}).`);
+      addLog(state, `${player.name} made a wrong claim (+${PENALTY}).`);
       return;
     }
 

@@ -10,17 +10,12 @@ const SUIT_SYMBOLS = { S: '\u2660', H: '\u2665', D: '\u2666', C: '\u2663' };
 const SUIT_NAMES = { S: 'spades', H: 'hearts', D: 'diamonds', C: 'clubs' };
 const SLOT_NAMES = ['top left', 'top right', 'bottom left', 'bottom right'];
 const ALL_SLOTS = [0, 1, 2, 3];
-// Ignore taps on your own cards just after a match window opens, so that a
-// double tap on "replace this card" is not taken as a wrong match.
-const MATCH_GUARD_MS = 600;
 
 const $ = (id) => document.getElementById(id);
 
 export function createUI(callbacks) {
   let view = null;
   let receivedAt = 0;
-  let windowSeenAt = 0;
-  let lastWindowId = null;
   let selectionKey = '';
   let selection = emptySelection();
   let actionsSignature = '';
@@ -95,10 +90,12 @@ export function createUI(callbacks) {
   // -------------------------------------------------------------- table
 
   function renderGame(nextView) {
+    const penaltyBefore = view?.round === nextView.round ? mySeat().penalty : 0;
     view = nextView;
     receivedAt = performance.now();
-    if (view.window && view.window.id !== lastWindowId) windowSeenAt = receivedAt;
-    lastWindowId = view.window?.id ?? null;
+    if (view.phase === 'window' && mySeat().penalty > penaltyBefore) {
+      toast(`Wrong card: +${mySeat().penalty - penaltyBefore} points.`);
+    }
 
     const key = [view.round, view.phase, view.currentId, view.window?.id, view.power?.stage].join('|');
     if (key !== selectionKey) {
@@ -128,15 +125,21 @@ export function createUI(callbacks) {
   const cardCount = (player) => player.slots.filter(Boolean).length;
   const canCallBaku = () => ['turn', 'drawn', 'window'].includes(view.phase) && !view.pendingPower;
 
-  // Works out what the player can do now: the prompt, the buttons, and which cards respond to taps.
+  // Works out what the player can do now: the text, the buttons, and which cards respond to taps.
+  // tone is 'act' (your move), 'match' (anyone may react), 'danger' (a mistake costs points) or 'wait'.
   function getControls() {
     const me = mySeat();
     const myTurn = view.currentId === view.you;
     const who = nameOf(view.currentId);
-    const out = { prompt: '', buttons: [], mine: [], theirs: [], onMine: null, onTheirs: null, draw: false };
+    const out = {
+      tone: myTurn ? 'act' : 'wait', title: '', prompt: '', buttons: [],
+      mine: [], theirs: [], onMine: null, onTheirs: null, draw: false,
+    };
 
     if (view.phase === 'peek') {
       const waiting = view.players.filter((p) => !p.ready && p.connected).map((p) => p.name);
+      out.title = `Round ${view.round}`;
+      out.tone = me.ready ? 'wait' : 'act';
       if (me.ready) {
         out.prompt = `Waiting for ${waiting.join(', ')}.`;
       } else if (view.me.looking) {
@@ -154,7 +157,8 @@ export function createUI(callbacks) {
     }
 
     if (view.phase === 'turn') {
-      out.prompt = myTurn ? 'Your turn. Draw a card.' : `${who}'s turn.`;
+      out.title = myTurn ? 'Your turn' : `${who}'s turn`;
+      out.prompt = myTurn ? 'Draw a card from the pile.' : `Waiting for ${who} to draw.`;
       if (myTurn) {
         out.draw = true;
         out.buttons.push(button('Draw a card', () => act({ type: 'draw' }), 'primary'));
@@ -162,18 +166,24 @@ export function createUI(callbacks) {
     } else if (view.phase === 'drawn') {
       if (myTurn) {
         const power = POWER_HINTS[view.drawn.rank];
-        out.prompt = `You drew ${cardText(view.drawn)}. Tap one of your cards to replace it, or play it to the stack${power ? ` to ${power}` : ''}.`;
+        out.title = `You drew ${cardText(view.drawn)}`;
+        out.prompt = power
+          ? `Play it to ${power}, or tap one of your cards to replace it.`
+          : 'Tap one of your cards to replace it, or play it to the stack.';
         out.mine = ALL_SLOTS;
         out.onMine = (slot) => act({ type: 'keep', slot });
-        out.buttons.push(button('Play it to the stack', () => act({ type: 'discard' }), 'primary'));
+        out.buttons.push(button(power ? 'Play it for its power' : 'Play it to the stack', () => act({ type: 'discard' }), 'primary'));
       } else {
-        out.prompt = `${who} is deciding what to do with the drawn card.`;
+        out.title = `${who}'s turn`;
+        out.prompt = `${who} drew a card and is deciding what to do.`;
       }
     } else if (view.phase === 'window') {
       windowControls(out, me);
     } else if (view.phase === 'power') {
       powerControls(out, myTurn, who);
     } else if (isOver()) {
+      out.tone = 'wait';
+      out.title = view.phase === 'matchEnd' ? 'Game over' : 'Round over';
       out.prompt = resultHeadline();
     }
 
@@ -200,23 +210,51 @@ export function createUI(callbacks) {
       selection = emptySelection();
     }
 
-    out.prompt = view.me.passed
-      ? 'Waiting for the others.'
-      : `Got a ${rankName(win.rank)}? Tap it to throw it away. A wrong card costs +${PENALTY}.`;
-    out.mine = ALL_SLOTS;
-    out.onMine = (slot) => {
-      if (performance.now() - windowSeenAt < MATCH_GUARD_MS) return;
-      act({ type: 'match', windowId, slot });
-    };
+    const card = withArticle(win.rank);
+    if (selection.matching) {
+      out.tone = 'danger';
+      out.title = `Throw away ${card}`;
+      out.prompt = `Tap the card you think is ${card}. If you are wrong, you get +${PENALTY}.`;
+      out.mine = ALL_SLOTS;
+      out.onMine = (slot) => {
+        selection = emptySelection();
+        act({ type: 'match', windowId, slot });
+        redraw();
+      };
+      out.buttons.push(button('Cancel', () => { selection = emptySelection(); redraw(); }));
+      return;
+    }
+
+    // Cards do not respond to taps here until the player says they want to throw one
+    // away. Otherwise a tap meant for something else, such as a power, costs points.
+    const myPower = view.currentId === view.you ? view.pendingPower : null;
+    out.tone = view.me.passed ? 'wait' : 'match';
+    out.title = myPower ? `You played ${card}` : `Anyone have ${card}?`;
+    if (myPower) {
+      out.prompt = view.me.passed
+        ? `Next you can ${POWER_HINTS[myPower]}. Waiting for the others to finish matching.`
+        : `Next you can ${POWER_HINTS[myPower]}. First, anyone can throw away ${card}.`;
+      if (!view.me.passed) {
+        out.buttons.push(button('Use its power', () => act({ type: 'pass', windowId }), 'primary'));
+      }
+    } else {
+      out.prompt = view.me.passed ? 'Waiting for the others.' : 'If you have one, you can throw it away.';
+    }
+    out.buttons.push(button(`Throw away ${card}`, () => {
+      selection = { ...emptySelection(), matching: true };
+      redraw();
+    }));
     if (held >= 3) {
-      for (const card of win.claimable) {
-        out.buttons.push(button(`Claim the ${rankName(card.rank)}`, () => {
-          selection = { ...emptySelection(), claimId: card.id };
+      for (const claimable of win.claimable) {
+        out.buttons.push(button(`Claim the ${rankName(claimable.rank)}`, () => {
+          selection = { ...emptySelection(), claimId: claimable.id };
           redraw();
-        }, 'primary'));
+        }));
       }
     }
-    if (!view.me.passed) out.buttons.push(button('Pass', () => act({ type: 'pass', windowId })));
+    if (!view.me.passed && !myPower) {
+      out.buttons.push(button('Pass', () => act({ type: 'pass', windowId }), 'primary'));
+    }
   }
 
   function claimControls(out, claimed, held, windowId) {
@@ -229,6 +267,8 @@ export function createUI(callbacks) {
       redraw();
     };
 
+    out.tone = 'danger';
+    out.title = `Claim the ${name}`;
     out.mine = ALL_SLOTS;
     out.onMine = (slot) => {
       const chosen = slots.includes(slot) ? slots.filter((s) => s !== slot) : [...slots, slot].slice(-needed);
@@ -237,8 +277,8 @@ export function createUI(callbacks) {
     };
     if (slots.length < needed) {
       out.prompt = needed === 2
-        ? `Claiming the ${name}: tap two cards that add up to 9.`
-        : `Claiming the ${name}: tap a 9.`;
+        ? `Tap two of your cards that add up to 9. A wrong claim costs +${PENALTY}.`
+        : `Tap your 9. A wrong claim costs +${PENALTY}.`;
     } else if (needed === 2) {
       out.prompt = `Where should the ${name} go?`;
       for (const slot of slots) {
@@ -253,8 +293,9 @@ export function createUI(callbacks) {
 
   function powerControls(out, myTurn, who) {
     const { type, stage } = view.power;
+    out.title = myTurn ? `Use your ${rankName(type)}` : `${who}'s turn`;
     if (!myTurn) {
-      out.prompt = `${who} is using a ${rankName(type)}.`;
+      out.prompt = `${who} is using ${withArticle(type)}.`;
       return;
     }
     if (stage === 'look') {
@@ -270,11 +311,11 @@ export function createUI(callbacks) {
     }
 
     if (type === '7') {
-      out.prompt = 'You played a 7. Tap one of your top cards to look at it.';
+      out.prompt = 'Tap one of your top cards to look at it.';
       out.mine = TOP_SLOTS;
       out.onMine = (slot) => act({ type: 'power', slot });
     } else if (type === '8') {
-      out.prompt = "You played an 8. Tap another player's top card to look at it.";
+      out.prompt = "Tap another player's top card to look at it.";
       out.theirs = TOP_SLOTS;
       out.onTheirs = (targetId, slot) => act({ type: 'power', targetId, slot });
     } else {
@@ -282,7 +323,7 @@ export function createUI(callbacks) {
       out.mine = TOP_SLOTS;
       out.onMine = (slot) => { selection = { ...selection, slots: [slot] }; redraw(); };
       if (selection.slots.length === 0) {
-        out.prompt = `You played a ${rankName(type)}. First tap one of your top cards to ${purpose}.`;
+        out.prompt = `First tap one of your top cards to ${purpose}.`;
       } else {
         out.prompt = "Now tap another player's top card.";
         out.theirs = TOP_SLOTS;
@@ -307,7 +348,7 @@ export function createUI(callbacks) {
     for (const player of ordered) {
       const isMe = player.id === view.you;
       if (!seats.has(player.id)) {
-        const seat = createSeat(player.id);
+        const seat = createSeat(player.id, isMe);
         seats.set(player.id, seat);
         $(isMe ? 'my-seat' : 'opponents').append(seat.root);
       }
@@ -315,7 +356,7 @@ export function createUI(callbacks) {
     }
   }
 
-  function createSeat(playerId) {
+  function createSeat(playerId, isMe) {
     const cards = ALL_SLOTS.map((slot) => {
       const node = el('button', { type: 'button', class: 'card' });
       node.addEventListener('click', () => onCardTap(playerId, slot));
@@ -323,9 +364,13 @@ export function createUI(callbacks) {
     });
     const name = el('span', { class: 'seat-name' });
     const info = el('span', { class: 'seat-info' });
+    // Powers only work on top cards, so your own rows are labelled.
+    const rowLabels = isMe
+      ? el('div', { class: 'row-labels', 'aria-hidden': 'true' }, [el('span', {}, 'Top'), el('span', {}, 'Bottom')])
+      : null;
     const root = el('div', { class: 'seat' }, [
       el('div', { class: 'seat-head' }, [name, info]),
-      el('div', { class: 'grid' }, cards),
+      el('div', { class: 'seat-body' }, [rowLabels, el('div', { class: 'grid' }, cards)]),
     ]);
     return { root, name, info, cards };
   }
@@ -336,7 +381,7 @@ export function createUI(callbacks) {
     seat.root.classList.toggle('is-away', !player.connected);
     seat.name.textContent = isMe ? `${player.name} (you)` : player.name;
     const info = [`${player.total} pts`];
-    if (player.penalty && !isOver()) info.push(`+${player.penalty} this round`);
+    if (player.penalty && !isOver()) info.push(`+${player.penalty}${isMe ? ' this round' : ''}`);
     if (!player.connected) info.push('away');
     else if (view.phase === 'peek' && player.ready) info.push('ready');
     seat.info.textContent = info.join(' \u00b7 ');
@@ -373,13 +418,16 @@ export function createUI(callbacks) {
     $('deck').classList.toggle('is-active', controls.draw);
     $('deck-count').textContent = `${view.deckCount} left`;
     drawFace($('stack'), view.stackTop, ['card', 'stack', ...(view.stackTop ? [] : ['card-empty'])]);
-    $('stack-label').textContent = view.window ? `Match: ${rankName(view.window.rank)}` : 'Stack';
+    $('stack-label').textContent = 'Stack';
+    $('stack').parentElement.classList.toggle('is-open', Boolean(view.window));
     $('drawn-pile').classList.toggle('is-visible', view.hasDrawn);
     drawFace($('drawn'), view.drawn, ['card', ...(view.drawn ? [] : ['card-back'])]);
     $('drawn-label').textContent = view.currentId === view.you ? 'You drew' : 'Drawn';
   }
 
-  function drawStatus({ prompt, buttons }) {
+  function drawStatus({ tone, title, prompt, buttons }) {
+    $('status').dataset.tone = tone;
+    if ($('prompt-title').textContent !== title) $('prompt-title').textContent = title;
     if ($('prompt').textContent !== prompt) $('prompt').textContent = prompt;
     buttonHandlers = buttons.map((b) => b.onClick);
     const signature = JSON.stringify(buttons.map((b) => [b.label, b.kind]));
@@ -478,6 +526,7 @@ export function createUI(callbacks) {
     const newest = String(view.log.at(-1)?.seq ?? '');
     if ($('log').dataset.newest === newest) return;
     $('log').dataset.newest = newest;
+    $('latest').textContent = view.log.at(-1)?.text ?? '';
     $('log').replaceChildren(...[...view.log].reverse().map((entry) => el('li', {}, entry.text)));
   }
 
@@ -544,7 +593,11 @@ const POWER_HINTS = {
 };
 
 function emptySelection() {
-  return { claimId: null, slots: [] };
+  return { matching: false, claimId: null, slots: [] };
+}
+
+function withArticle(rank) {
+  return `${rank === 'A' || rank === '8' ? 'an' : 'a'} ${rankName(rank)}`;
 }
 
 function button(label, onClick, kind = '') {
@@ -552,9 +605,7 @@ function button(label, onClick, kind = '') {
 }
 
 function cardText(card) {
-  if (card.rank === JOKER) return 'a Joker';
-  const name = rankName(card.rank);
-  return `${name === 'Ace' || name === '8' ? 'an' : 'a'} ${name} of ${SUIT_NAMES[card.suit]}`;
+  return card.rank === JOKER ? 'a Joker' : `${withArticle(card.rank)} of ${SUIT_NAMES[card.suit]}`;
 }
 
 function drawFace(node, card, classes) {
@@ -565,9 +616,21 @@ function drawFace(node, card, classes) {
   const face = card ? `${card.rank}|${card.suit}` : '';
   if (node.dataset.face === face) return;
   node.dataset.face = face;
-  if (!card) node.replaceChildren();
-  else if (card.rank === JOKER) node.replaceChildren(el('span', { class: 'rank' }, '\u2605'), el('span', { class: 'suit' }, 'Joker'));
-  else node.replaceChildren(el('span', { class: 'rank' }, card.rank), el('span', { class: 'suit' }, SUIT_SYMBOLS[card.suit]));
+  if (!card) {
+    node.replaceChildren();
+    return;
+  }
+  const [rank, suit] = card.rank === JOKER ? ['\u2605', 'Joker'] : [card.rank, SUIT_SYMBOLS[card.suit]];
+  const corner = card.rank === JOKER ? '\u2605' : `${rank}${suit}`;
+  node.replaceChildren(
+    el('span', { class: 'corner corner-start' }, corner),
+    el('span', { class: 'rank' }, rank),
+    el('span', { class: 'suit' }, suit),
+    el('span', { class: 'corner corner-end' }, corner),
+  );
+  if (!matchMedia('(prefers-reduced-motion: reduce)').matches) {
+    node.animate([{ transform: 'rotateY(90deg)' }, { transform: 'none' }], { duration: 220, easing: 'ease-out' });
+  }
 }
 
 // Text always goes in as text nodes, so player names cannot inject markup.

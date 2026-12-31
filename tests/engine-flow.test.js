@@ -94,6 +94,17 @@ test('the first turn moves round the table each round, even after someone is rem
   assert.equal(starter(), 'p2');
 });
 
+test('the log does not name cards shown by a wrong match or a wrong claim', () => {
+  let state = play([['2', '2', '2', '2'], ['K', 'Q', '3', '3']]);
+  state.deck = cards('A');
+  state = act(act(state, 'p0', { type: 'draw' }), 'p0', { type: 'discard' });
+  const { id: windowId, claimable } = state.window;
+  state = act(state, 'p1', { type: 'match', windowId, slot: 0 });
+  state = act(state, 'p1', { type: 'claim', windowId, cardId: claimable[0], slots: [0, 1], placeSlot: 0 });
+  assert.equal(state.players[1].penalty, 10);
+  for (const { text } of state.log.slice(-2)) assert.doesNotMatch(text, /King|Queen/);
+});
+
 test('once a round is over everyone sees every card', () => {
   const state = act(play([['2', '3', '4', '5'], ['6', '7', null, '9']]), 'p0', { type: 'baku' });
   for (const viewer of ['p0', 'p1']) {

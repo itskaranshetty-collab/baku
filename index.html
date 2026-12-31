@@ -84,8 +84,13 @@
         </div>
       </div>
 
-      <div class="status">
-        <p id="prompt" class="prompt" aria-live="polite"></p>
+      <p id="latest" class="latest" aria-hidden="true"></p>
+
+      <div id="status" class="status" data-tone="wait">
+        <div aria-live="polite">
+          <p id="prompt-title" class="prompt-title"></p>
+          <p id="prompt" class="prompt"></p>
+        </div>
         <div id="timer" class="timer" aria-hidden="true"><div id="timer-bar" class="timer-bar"></div></div>
         <div id="actions" class="actions"></div>
       </div>
@@ -146,7 +151,7 @@
     <ol>
       <li>Draw the top card of the face-down pile.</li>
       <li>Either keep it, which means it must replace one of your cards, and that card goes to the stack. Or play the drawn card straight to the stack.</li>
-      <li>Once a card lands on the stack, everyone, including you, can throw away a card of the same number. There are a few seconds to do this (5 by default; the host can change it), and several players can do it. If everyone passes, play moves on early. A wrong card costs +5, is shown to everyone, and goes back to its place.</li>
+      <li>Once a card lands on the stack, everyone, including you, can throw away a card of the same number. Press Throw away, then tap your card. There are a few seconds to do this (8 by default; the host can change it), and several players can do it. If everyone passes, play moves on early. A wrong card costs +5, is shown to everyone, and goes back to its place.</li>
     </ol>
 
     <h3>Power cards</h3>
