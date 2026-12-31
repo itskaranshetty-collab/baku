@@ -70,7 +70,7 @@
 
       <div class="centre">
         <div class="pile">
-          <button id="deck" class="card card-back deck" type="button" aria-label="Draw pile"></button>
+          <button id="deck" class="card card-back deck" type="button" aria-label="Draw pile"><span id="deck-wait" class="deck-wait"></span></button>
           <span id="deck-count" class="pile-label"></span>
         </div>
         <div class="pile">
@@ -101,6 +101,7 @@
     </section>
   </main>
 
+  <div id="motion" class="motion" aria-hidden="true"></div>
   <div id="toast" class="toast" role="alert" hidden></div>
 
   <dialog id="baku-dialog" class="dialog">
@@ -146,10 +147,11 @@
       <li>To keep it, tap the card of yours it should replace. That card goes to the stack.</li>
       <li>To play it instead, tap the stack.</li>
     </ol>
+    <p>After each turn there is a 2-second pause before the next player can draw, so that everyone can react to the card on top.</p>
 
     <h3>Throwing away matching cards</h3>
     <p>If you have a card with the same number as the top of the stack, you can throw it away, whoever's turn it is. <strong>Tap your card, then tap the stack.</strong></p>
-    <p>There is no timer: everyone has a chance until a different card lands on top, so be quick. Several players can match the same card. A wrong card costs +5, is shown to everyone for a moment, and goes back to its place. If you are just too late, it costs nothing.</p>
+    <p>Everyone has a chance until a different card lands on top, so be quick. Several players can match the same card. A wrong card costs +5, is shown to everyone for a moment, and goes back to its place. If you are just too late, it costs nothing.</p>
 
     <h3>Power cards</h3>
     <p>Power cards are optional, and only work when drawn from the pile and played straight to the stack. They only work on top-row cards and are used straight away, before the next turn.</p>

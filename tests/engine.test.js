@@ -30,8 +30,10 @@ function fresh(hands, { deck = [], stack = [], config = {}, host = 0 } = {}) {
 
 const at = (now) => ({ now, rng: ENV.rng });
 
+// Draws skip the gap between turns here, so that most tests can ignore the clock.
 const act = (state, who, action, env = ENV) => {
-  const result = applyAction(state, who, action, env);
+  const from = action.type === 'draw' ? { ...state, drawAt: 0 } : state;
+  const result = applyAction(from, who, action, env);
   assert.equal(result.error, null, `${who} ${action.type} should succeed: ${result.error}`);
   return result.state;
 };

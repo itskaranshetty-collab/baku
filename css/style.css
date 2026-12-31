@@ -277,10 +277,42 @@ input::placeholder { color: var(--muted); opacity: 1; }
 }
 
 .card.is-active { box-shadow: 0 0 0 3px var(--cyan), 0 0 16px 3px var(--cyan-soft); }
-.card.mark-placed { box-shadow: 0 0 0 2px var(--cyan-soft), 0 0 12px 4px var(--cyan-soft); }
-.card.mark-looked { box-shadow: 0 0 0 3px var(--text); }
+.card.mark-placed { box-shadow: 0 0 0 3px var(--text), 0 0 14px 4px var(--cyan-soft); }
+.card.mark-looked { box-shadow: 0 0 0 3px var(--lavender), 0 0 14px 4px rgba(202, 191, 250, 0.4); }
 .card.mark-swapped { box-shadow: 0 0 0 3px var(--lavender); }
 .card.mark-wrong { box-shadow: 0 0 0 3px var(--pink-deep); animation: shake 0.35s ease-in-out; }
+
+/* A label on a card that has just changed. Never drawn over a card's face. */
+.card-back.mark-placed::after, .card-back.mark-swapped::after {
+  position: absolute;
+  padding: 0.15em 0.4em;
+  font-size: calc(var(--card-w) * 0.27);
+  font-weight: 800;
+  line-height: 1.1;
+  color: var(--ink);
+  border-radius: 0.5em;
+}
+
+.card-back.mark-placed::after { content: 'new'; background: var(--paper); }
+.card-back.mark-swapped::after { content: '\21C4'; font-size: calc(var(--card-w) * 0.42); background: var(--lavender); }
+
+/* Copies of cards that fly over the table. */
+.motion { position: absolute; top: 0; left: 0; z-index: 10; width: 0; height: 0; pointer-events: none; }
+.ghost { position: absolute; top: 0; left: 0; transform-origin: 0 0; transition: none; box-shadow: 0 8px 18px rgba(0, 0, 0, 0.45); }
+.ghost-new { box-shadow: 0 0 0 3px var(--text), 0 8px 18px rgba(0, 0, 0, 0.45); }
+.ghost-stay { box-shadow: 0 0 0 3px var(--muted), 0 8px 18px rgba(0, 0, 0, 0.45); }
+.ghost-swap { box-shadow: 0 0 0 4px var(--lavender), 0 0 22px 6px rgba(202, 191, 250, 0.5); }
+
+/* Drains away while the next player waits to draw. */
+.deck-wait {
+  position: absolute;
+  inset: 0;
+  background: rgba(11, 22, 27, 0.72);
+  border-radius: calc(var(--card-w) * 0.07);
+  transform: scaleY(0);
+  transform-origin: bottom;
+}
+
 .card.is-selected { transform: translateY(-4px); box-shadow: 0 0 0 3px var(--yellow), 0 10px 16px rgba(0, 0, 0, 0.45); }
 
 .card:enabled:active { transform: scale(0.96); }
@@ -329,6 +361,8 @@ input::placeholder { color: var(--muted); opacity: 1; }
 
 .seat.is-current { border-color: var(--cyan); }
 .seat.is-current .seat-name { color: var(--cyan); }
+.seat.is-power { border-color: var(--lavender); }
+.seat.is-power .seat-name { color: var(--lavender); }
 .seat.is-away { opacity: 0.55; }
 
 .seat-head { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; margin-bottom: 5px; }
@@ -369,7 +403,8 @@ input::placeholder { color: var(--muted); opacity: 1; }
 .drawn-pile { visibility: hidden; }
 .drawn-pile.is-visible { visibility: visible; }
 
-.status { display: grid; justify-items: center; gap: 8px; min-width: 0; }
+/* Tall enough for two lines or for buttons, so that nothing below moves. */
+.status { display: grid; justify-items: center; align-content: start; gap: 8px; min-width: 0; min-height: 80px; }
 
 .prompt {
   max-width: 100%;
@@ -380,7 +415,11 @@ input::placeholder { color: var(--muted); opacity: 1; }
 }
 
 .prompt.is-mine { font-weight: 700; color: var(--text); }
-.status .actions { min-height: 44px; }
+.prompt[class*="tone-"] { padding: 5px 14px; font-weight: 700; line-height: 1.25; border-radius: 16px; }
+.prompt.tone-power { color: var(--lavender); background: rgba(202, 191, 250, 0.16); }
+.prompt.tone-swap { color: #231c45; background: var(--lavender); }
+.prompt.tone-stay { color: var(--text); background: var(--panel-2); }
+.status .actions:empty { display: none; }
 
 .my-seat .seat { --card-w: 66px; --card-gap: 8px; padding: 8px 12px 10px 8px; }
 .my-seat .seat-head { width: 0; min-width: 100%; } /* long names must not widen the seat */

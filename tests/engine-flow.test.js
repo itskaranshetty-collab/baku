@@ -2,7 +2,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  DISCONNECT_GRACE_MS, LATE_MS, applyAction, createGame, setConnected, tick, viewFor,
+  DISCONNECT_GRACE_MS, LATE_MS, TURN_GAP_MS, applyAction, createGame, setConnected, tick, viewFor,
 } from '../js/engine.js';
 
 const ENV = { now: 1000, rng: () => 0.5 };
@@ -10,8 +10,10 @@ let nextId = 500;
 const card = (rank) => ({ id: nextId++, rank, suit: rank === 'JOKER' ? null : 'S' });
 const cards = (...ranks) => ranks.map((rank) => (rank ? card(rank) : null));
 
+// Draws skip the gap between turns here, so that most tests can ignore the clock.
 function act(state, who, action, env = ENV) {
-  const { state: next, error } = applyAction(state, who, action, env);
+  const from = action.type === 'draw' ? { ...state, drawAt: 0 } : state;
+  const { state: next, error } = applyAction(from, who, action, env);
   assert.equal(error, null, `${who} ${action.type} should succeed: ${error}`);
   return next;
 }
@@ -127,4 +129,60 @@ test('once a round is over everyone sees every card', () => {
     const ranks = viewFor(state, viewer, ENV.now).players.map((p) => p.slots.map((s) => s?.card.rank ?? null));
     assert.deepEqual(ranks, [['2', '3', '4', '5'], ['6', '7', null, '9']]);
   }
+});
+
+test('the next player must wait before drawing, but others can throw and Baku can be called', () => {
+  let state = play([['2', '2', '2', '2'], ['3', '3', '3', '3'], ['9', '4', '4', '4']]);
+  assert.equal(viewFor(state, 'p0', ENV.now).drawIn, 0, 'the first turn of a round starts at once');
+  state.deck = cards('5', '9');
+  state = act(act(state, 'p0', { type: 'draw' }), 'p0', { type: 'discard' });
+  assert.equal(viewFor(state, 'p1', ENV.now + 500).drawIn, TURN_GAP_MS - 500);
+  const early = applyAction(state, 'p1', { type: 'draw' }, { now: ENV.now + TURN_GAP_MS - 1 });
+  assert.match(early.error, /a moment to react/);
+  assert.equal(early.state.players[1].penalty, 0);
+  const matched = act(state, 'p2', { type: 'throw', topId: state.top.id, slots: [0] }, { now: ENV.now + 100 });
+  assert.equal(matched.drawAt, state.drawAt, 'a match does not make the next player wait longer');
+  assert.equal(act(state, 'p2', { type: 'baku' }, { now: ENV.now + 100 }).phase, 'roundEnd');
+  assert.equal(applyAction(matched, 'p1', { type: 'draw' }, { now: ENV.now + TURN_GAP_MS }).error, null);
+});
+
+test('the gap starts again after a power ends and after a claim puts up a new top card', () => {
+  let state = play([['2', '3', '2', '2'], ['3', '3', '3', '3']]);
+  state.deck = cards('J');
+  state = act(act(state, 'p0', { type: 'draw' }), 'p0', { type: 'discard' });
+  const later = { now: ENV.now + 9000 };
+  state = act(state, 'p0', { type: 'power', mySlot: 0, targetId: 'p1', slot: 1 }, later);
+  assert.equal(viewFor(state, 'p1', later.now).drawIn, TURN_GAP_MS);
+
+  let claim = play([['2', '2', '2', '2'], ['4', '5', '3', '3']]);
+  claim.deck = cards('A');
+  claim = act(act(claim, 'p0', { type: 'draw' }), 'p0', { type: 'discard' });
+  claim = act(claim, 'p1', { type: 'throw', topId: claim.top.id, slots: [0, 1] }, later);
+  assert.equal(viewFor(claim, 'p1', later.now).drawIn, TURN_GAP_MS);
+});
+
+test('everyone is told the same moves, and never the hidden cards involved', () => {
+  let state = play([['2', '6', '2', '2'], ['3', '10', '3', '3'], ['4', '4', '4', '4']]);
+  state.deck = cards('8', 'K', 'Q');
+  const same = () => {
+    const [a, b, c] = ['p0', 'p1', 'p2'].map((id) => viewFor(state, id, ENV.now).moves);
+    assert.deepEqual(a, b);
+    assert.deepEqual(b, c);
+    return a.at(-1);
+  };
+  state = act(state, 'p0', { type: 'draw' });
+  const { seq, ...drew } = same();
+  assert.deepEqual(drew, { kind: 'draw', playerId: 'p0' });
+  state = act(state, 'p0', { type: 'discard' });
+  assert.deepEqual(same().cards, [{ rank: 'Q', suit: 'S' }]);
+  const places = [{ playerId: 'p0', slot: 1 }, { playerId: 'p1', slot: 1 }];
+  state = act(state, 'p0', { type: 'power', mySlot: 1, targetId: 'p1', slot: 1 });
+  assert.deepEqual(same(), { seq: seq + 2, kind: 'look', playerId: 'p0', places });
+  const swapped = act(state, 'p0', { type: 'powerDone', swap: true });
+  assert.deepEqual(swapped.moves.at(-1), { seq: seq + 3, kind: 'swap', playerId: 'p0', places });
+  state = act(state, 'p0', { type: 'powerDone', swap: false });
+  assert.deepEqual(same(), { seq: seq + 3, kind: 'noSwap', playerId: 'p0', places });
+  state = act(act(state, 'p1', { type: 'draw' }), 'p1', { type: 'keep', slot: 1 });
+  const { seq: _, ...kept } = same();
+  assert.deepEqual(kept, { kind: 'keep', playerId: 'p1', slots: [1], cards: [{ rank: '10', suit: 'S' }] }, 'the kept King stays secret');
 });

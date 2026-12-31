@@ -26,11 +26,14 @@ export const DISCONNECT_GRACE_MS = 10000;
 // so that a slow connection does not cost anyone a card they threw in time. It allows for
 // the trip there and back plus the last-moment taps that ui.js accepts (LAST_TAP_MS).
 export const LATE_MS = 600;
+// How long the next player must wait before drawing, so that everyone can react to the last turn.
+export const TURN_GAP_MS = 2000;
 
 export const DEFAULT_CONFIG = { jokers: 2, rounds: 5 };
 
 const SLOT_NAMES = ['top left', 'top right', 'bottom left', 'bottom right'];
 const LOG_LIMIT = 40;
+const MOVE_LIMIT = 8;
 
 class RuleError extends Error {}
 
@@ -103,6 +106,8 @@ export function createGame({ players, hostId, config }, env = {}) {
     history: [],
     log: [],
     logSeq: 0,
+    moves: [],
+    moveSeq: 0,
   };
   startRound(state, withDefaults(env));
   return state;
@@ -127,6 +132,7 @@ function startRound(state, env) {
     drawn: null,
     top: null, // the card everyone can throw at: { id, cardId, rank }
     prevTop: null,
+    drawAt: 0, // the earliest time the next card may be drawn
     topSeq: state.topSeq ?? 0,
     power: null,
     marks: [],
@@ -227,6 +233,7 @@ export function viewFor(state, playerId, now = Date.now()) {
     hasDrawn: state.drawn !== null,
     drawn: state.drawn && current.id === playerId ? publicCard(state.drawn) : null,
     top: top && { id: top.id, rank: top.rank },
+    drawIn: state.phase === 'turn' ? Math.max(0, state.drawAt - now) : 0,
     power: power && {
       type: power.type,
       playerId: power.playerId,
@@ -236,6 +243,7 @@ export function viewFor(state, playerId, now = Date.now()) {
     results: state.results && structuredClone(state.results),
     history: structuredClone(state.history),
     log: state.log.map((entry) => ({ ...entry })),
+    moves: structuredClone(state.moves),
   };
 }
 
@@ -271,11 +279,13 @@ const ACTIONS = {
 
   draw(state, player, _action, env) {
     requireTurn(state, player, 'turn');
+    require(env.now >= state.drawAt, 'Give everyone a moment to react first.');
     if (state.deck.length === 0) reshuffleStack(state, env.rng);
     require(state.deck.length > 0, 'There are no cards left to draw.');
     state.drawn = state.deck.pop();
     state.phase = 'drawn';
     addLog(state, `${player.name} drew a card.`);
+    addMove(state, 'draw', player);
   },
 
   keep(state, player, { slot }, env) {
@@ -285,8 +295,9 @@ const ACTIONS = {
     state.drawn = null;
     addMark(state, player, slot, 'placed', env.now);
     addLog(state, `${player.name} kept the card (${SLOT_NAMES[slot]}) and played ${describe(replaced)}.`);
+    addMove(state, 'keep', player, { slots: [slot], cards: [replaced] });
     playToStack(state, replaced, env.now);
-    nextTurn(state);
+    nextTurn(state, env.now);
   },
 
   discard(state, player, _action, env) {
@@ -294,9 +305,10 @@ const ACTIONS = {
     const card = state.drawn;
     state.drawn = null;
     addLog(state, `${player.name} played ${describe(card)} from the pile.`);
+    addMove(state, 'play', player, { cards: [card] });
     playToStack(state, card, env.now);
-    if (POWER_RANKS.includes(card.rank)) startPower(state, card.rank);
-    else nextTurn(state);
+    if (POWER_RANKS.includes(card.rank)) startPower(state, card.rank, env.now);
+    else nextTurn(state, env.now);
   },
 
   // Throws cards at the top of the stack. Anyone can, at any time, until it is covered.
@@ -314,7 +326,7 @@ const ACTIONS = {
       'That card has just been swapped.');
 
     if (given.length === 1 && given[0].rank === target.rank) {
-      matchTop(state, player, slots[0], target);
+      matchTop(state, player, slots[0], target, env.now);
       return;
     }
 
@@ -338,13 +350,14 @@ const ACTIONS = {
     setSlot(player, slots[0], claimed);
     addMark(state, player, slots[0], 'placed', env.now);
     addLog(state, `${player.name} claimed ${describe(claimed)} with ${given.map(describe).join(' and ')}.`);
+    addMove(state, 'claim', player, { slots: [...slots], cards: given, claimed });
     if (target.late) {
       state.stack.splice(-1, 0, ...given);
     } else {
       state.stack.push(...given);
       setTop(state, given.at(-1), env.now);
     }
-    settlePower(state);
+    settlePower(state, env.now);
   },
 
   // 7: { slot }   8: { targetId, slot }   J and Q: { mySlot, targetId, slot }
@@ -355,7 +368,7 @@ const ACTIONS = {
 
     if (power.type === '7') {
       requireTopCard(player, slot);
-      lookAt(state, [player, slot]);
+      lookAt(state, player, [player, slot]);
       addMark(state, player, slot, 'looked', env.now);
       addLog(state, `${player.name} looked at their own ${SLOT_NAMES[slot]} card.`);
       return;
@@ -366,7 +379,7 @@ const ACTIONS = {
     const theirs = requireTopCard(target, slot);
 
     if (power.type === '8') {
-      lookAt(state, [target, slot]);
+      lookAt(state, player, [target, slot]);
       addMark(state, target, slot, 'looked', env.now);
       addLog(state, `${player.name} looked at ${target.name}'s ${SLOT_NAMES[slot]} card.`);
       return;
@@ -375,10 +388,10 @@ const ACTIONS = {
     const mine = requireTopCard(player, mySlot);
     if (power.type === 'J') {
       swapCards(state, player, mySlot, mine, target, slot, theirs, env.now);
-      endPower(state);
+      endPower(state, env.now);
       return;
     }
-    lookAt(state, [player, mySlot], [target, slot]);
+    lookAt(state, player, [player, mySlot], [target, slot]);
     addLog(state, `${player.name} is comparing their ${SLOT_NAMES[mySlot]} card with ${target.name}'s ${SLOT_NAMES[slot]} card.`);
   },
 
@@ -394,16 +407,18 @@ const ACTIONS = {
         swapCards(state, player, a.slot, player.slots[a.slot], target, b.slot, target.slots[b.slot], env.now);
       } else {
         addLog(state, `${player.name} decided not to swap.`);
+        addMove(state, 'noSwap', player, { places: power.seen.map(({ playerId, slot }) => ({ playerId, slot })) });
       }
     }
-    endPower(state);
+    endPower(state, env.now);
   },
 
-  powerSkip(state, player) {
+  powerSkip(state, player, _action, env) {
     requireTurn(state, player, 'power');
     require(state.power.stage === 'choose', 'You have already used this card.');
     addLog(state, `${player.name} did not use the ${rankName(state.power.type)}.`);
-    endPower(state);
+    addMove(state, 'skip', player, { power: state.power.type });
+    endPower(state, env.now);
   },
 
   baku(state, player) {
@@ -461,6 +476,7 @@ function setTop(state, card, now) {
   state.prevTop = state.top && { ...state.top, endedAt: now };
   state.topSeq += 1;
   state.top = { id: state.topSeq, cardId: card.id, rank: card.rank };
+  state.drawAt = now + TURN_GAP_MS;
 }
 
 function findTarget(state, topId, now) {
@@ -471,7 +487,7 @@ function findTarget(state, topId, now) {
   return { ...prevTop, late: true };
 }
 
-function matchTop(state, player, slot, target) {
+function matchTop(state, player, slot, target, now) {
   const card = player.slots[slot];
   setSlot(player, slot, null);
   if (target.late) {
@@ -481,14 +497,15 @@ function matchTop(state, player, slot, target) {
     state.top.cardId = card.id; // same number, so the same id: others can still match it
   }
   addLog(state, `${player.name} matched with ${describe(card)}.`);
+  addMove(state, 'match', player, { slots: [slot], cards: [card] });
   if (cardCount(player) === 0) endRound(state, player, true);
-  else settlePower(state);
+  else settlePower(state, now);
 }
 
-function startPower(state, type) {
+function startPower(state, type, now) {
   if (!powerIsUsable(state, type)) {
     addLog(state, `There are no top cards to use the ${rankName(type)} on.`);
-    nextTurn(state);
+    nextTurn(state, now);
     return;
   }
   state.phase = 'power';
@@ -496,13 +513,13 @@ function startPower(state, type) {
 }
 
 // Throws can happen while a power is in use. If one takes away a card the power needs, the power ends.
-function settlePower(state) {
+function settlePower(state, now) {
   if (state.phase !== 'power') return;
   const { type, stage, seen } = state.power;
   const intact = stage === 'choose'
     ? powerIsUsable(state, type)
     : seen.every((s) => state.players.find((p) => p.id === s.playerId).slots[s.slot]?.id === s.cardId);
-  if (!intact) endPower(state);
+  if (!intact) endPower(state, now);
 }
 
 function powerIsUsable(state, type) {
@@ -514,9 +531,10 @@ function powerIsUsable(state, type) {
   return hasTop(user) && othersHaveTop;
 }
 
-function lookAt(state, ...places) {
+function lookAt(state, player, ...places) {
   state.power.stage = 'look';
   state.power.seen = places.map(([owner, slot]) => ({ playerId: owner.id, slot, cardId: owner.slots[slot].id }));
+  addMove(state, 'look', player, { places: places.map(([owner, slot]) => ({ playerId: owner.id, slot })) });
 }
 
 function swapCards(state, player, mySlot, mine, target, slot, theirs, now) {
@@ -524,18 +542,20 @@ function swapCards(state, player, mySlot, mine, target, slot, theirs, now) {
   setSlot(target, slot, mine);
   addMark(state, player, mySlot, 'swapped', now);
   addMark(state, target, slot, 'swapped', now);
+  addMove(state, 'swap', player, { places: [{ playerId: player.id, slot: mySlot }, { playerId: target.id, slot }] });
   addLog(state, `${player.name} swapped their ${SLOT_NAMES[mySlot]} card with ${target.name}'s ${SLOT_NAMES[slot]} card.`);
 }
 
-function endPower(state) {
+function endPower(state, now) {
   state.power = null;
-  nextTurn(state);
+  nextTurn(state, now);
 }
 
-function nextTurn(state) {
+function nextTurn(state, now) {
   state.turnIndex = (state.turnIndex + 1) % state.players.length;
   state.turnsTaken += 1;
   state.phase = 'turn';
+  state.drawAt = now + TURN_GAP_MS;
 }
 
 function skipAwayPlayer(state, now) {
@@ -545,7 +565,7 @@ function skipAwayPlayer(state, now) {
     state.drawn = null;
   }
   state.power = null;
-  nextTurn(state);
+  nextTurn(state, now);
 }
 
 function reshuffleStack(state, rng) {
@@ -657,6 +677,18 @@ function addMark(state, player, slot, kind, now, revealed = false) {
   state.marks.push({
     playerId: player.id, slot, kind, revealed, cardId: player.slots[slot].id, until: now + REVEAL_MS,
   });
+}
+
+// Recent moves, so that every screen can animate what happened. Everyone gets the same list,
+// so it may only name cards that were played face up on the stack.
+function addMove(state, kind, player, { cards, claimed, ...details } = {}) {
+  const face = ({ rank, suit }) => ({ rank, suit });
+  state.moveSeq += 1;
+  state.moves.push({
+    seq: state.moveSeq, kind, playerId: player.id, ...details,
+    ...(cards && { cards: cards.map(face) }), ...(claimed && { claimed: face(claimed) }),
+  });
+  if (state.moves.length > MOVE_LIMIT) state.moves.shift();
 }
 
 function addLog(state, text) {

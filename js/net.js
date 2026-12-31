@@ -8,7 +8,7 @@ import {
 } from './engine.js';
 
 // Raise the version when the messages change, so that old and new pages cannot join each other.
-const ID_PREFIX = 'baku-card-game-v2-';
+const ID_PREFIX = 'baku-card-game-v3-';
 // No letters or digits that are easily confused when read aloud.
 const CODE_LETTERS = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789';
 const CODE_LENGTH = 5;

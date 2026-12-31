@@ -5,6 +5,7 @@ import {
   BOTTOM_SLOTS, FAILED_BAKU_PENALTY, JOKER, MAX_PLAYERS, MIN_PLAYERS, PENALTY, TOP_SLOTS, isNegative, rankName,
 } from './engine.js';
 import { cardFace, preloadCards } from './cards.js';
+import { createMotion } from './motion.js';
 
 const SUIT_NAMES = { S: 'spades', H: 'hearts', D: 'diamonds', C: 'clubs' };
 const SLOT_NAMES = ['top left', 'top right', 'bottom left', 'bottom right'];
@@ -15,6 +16,8 @@ const REACTION_MS = 300;
 const LAST_TAP_MS = 250;
 // Stops a double tap from being sent twice while waiting for the host's answer.
 const RESEND_MS = 400;
+// How long the result of a swap stays on show.
+const NOTICE_MS = 3000;
 
 const $ = (id) => document.getElementById(id);
 
@@ -28,7 +31,11 @@ export function createUI(callbacks) {
   let actionsSignature = '';
   let buttonHandlers = [];
   let toastTimer = null;
+  let notice = null; // { text, tone, until }
+  let drawReadyAt = 0;
+  let deckWait = null;
   const seats = new Map();
+  const motion = createMotion($('motion'));
 
   function act(action) {
     if (performance.now() < lockedUntil) return;
@@ -43,6 +50,8 @@ export function createUI(callbacks) {
     $('leave').hidden = name === 'home';
     if (name !== 'table') {
       view = null;
+      notice = null;
+      motion.clear();
       seats.clear();
       $('opponents').replaceChildren();
       $('my-seat').replaceChildren();
@@ -107,8 +116,10 @@ export function createUI(callbacks) {
       lastChance = selection.slots.length && view.round === nextView.round ? selection : null;
       if (lastChance) setTimeout(redraw, LAST_TAP_MS + 10);
     }
+    const before = view;
     view = nextView;
     lockedUntil = 0;
+    updateDeckWait();
     const penalty = mySeat().penalty - penaltyBefore;
     if (penalty > 0 && view.phase !== 'peek' && !isOver()) toast(`Wrong card: +${penalty}`);
 
@@ -119,7 +130,82 @@ export function createUI(callbacks) {
       || selection.slots.some((slot, i) => slots[slot]?.rev !== selection.revs[i]);
     if (key !== stepKey || stale || isOver()) selection = emptySelection();
     stepKey = key;
+
+    const moves = before?.round === view.round && !isOver()
+      ? view.moves.filter((m) => m.seq > (before.moves.at(-1)?.seq ?? 0)) : [];
+    if (!moves.length && before?.round !== view.round) notice = null;
+    moves.forEach(announce);
     redraw();
+    // After a dropped connection there may be several to catch up on. Those are not replayed.
+    if (moves.length <= 3) for (const move of moves) animate(move, before);
+  }
+
+  // The next player has to wait a moment before drawing. The pile shows how long is left.
+  function updateDeckWait() {
+    const readyAt = performance.now() + view.drawIn;
+    if (view.drawIn === 0) {
+      if (view.phase !== 'turn') deckWait?.cancel();
+      return;
+    }
+    if (Math.abs(readyAt - drawReadyAt) < 150) return; // the same wait, reported again
+    drawReadyAt = readyAt;
+    deckWait?.cancel();
+    deckWait = $('deck-wait').animate([{ transform: 'scaleY(1)' }, { transform: 'scaleY(0)' }], { duration: view.drawIn });
+    setTimeout(redraw, view.drawIn + 20);
+  }
+
+  // Tells everyone how a power card ended.
+  function announce({ kind, playerId, places, power }) {
+    const who = playerId === view.you ? 'You' : nameOf(playerId);
+    let text;
+    if (kind === 'swap') {
+      const other = places[1].playerId;
+      text = `${who} swapped cards with ${other === view.you ? 'you' : nameOf(other)}`;
+    } else if (kind === 'noSwap') text = `No swap: ${who === 'You' ? 'you' : who} left both cards in place`;
+    else if (kind === 'skip') text = `${who} did not use the ${rankName(power)}`;
+    else return;
+    notice = { text, tone: kind === 'swap' ? 'swap' : 'stay', until: performance.now() + NOTICE_MS };
+    setTimeout(redraw, NOTICE_MS + 20);
+  }
+
+  // Shows where the cards went. before is the table as it was, which is how this player
+  // may know a card that everyone else sees face down.
+  function animate({ kind, playerId, slots = [], cards = [], claimed, places = [] }, before) {
+    const spot = (id, slot) => seats.get(id).cards[slot];
+    const known = (id, slot) => before.players.find((p) => p.id === id)?.slots[slot]?.card ?? null;
+    const [deck, stack, drawn] = [$('deck'), $('stack'), $('drawn')];
+
+    if (kind === 'draw') {
+      motion.fly(deck, drawn, { duration: 260 });
+      motion.hide(drawn, 260);
+    } else if (kind === 'play') {
+      motion.cover(stack, before.stackTop, 400);
+      motion.fly(drawn, stack, { card: cards[0], duration: 400 });
+    } else if (kind === 'keep') {
+      // First the old card leaves, face up, and then the new one takes its place.
+      const place = spot(playerId, slots[0]);
+      motion.cover(stack, before.stackTop, 650);
+      motion.hide(place, 1000);
+      motion.fly(drawn, place, { card: before.drawn, duration: 600, delay: 400, tone: 'new' });
+      motion.fly(place, stack, { card: cards[0], duration: 650 });
+    } else if (kind === 'match' || kind === 'claim') {
+      motion.cover(stack, before.stackTop, 550);
+      if (claimed) {
+        motion.hide(spot(playerId, slots[0]), 1050);
+        motion.fly(stack, spot(playerId, slots[0]), { card: claimed, duration: 600, delay: 450, tone: 'new' });
+      }
+      slots.forEach((slot, i) => motion.fly(spot(playerId, slot), stack, { card: cards[i] }));
+    } else if (kind === 'swap') {
+      const [a, b] = places;
+      const [first, second] = [spot(a.playerId, a.slot), spot(b.playerId, b.slot)];
+      const options = { duration: 1200, bend: 34, tone: 'swap' };
+      motion.hide(first, 1200);
+      motion.hide(second, 1200);
+      motion.fly(first, second, { ...options, card: known(a.playerId, a.slot) });
+      motion.fly(second, first, { ...options, card: known(b.playerId, b.slot) });
+    } else if (kind === 'noSwap') {
+      motion.turnBack(...places.map((p) => spot(p.playerId, p.slot)), 1200);
+    }
   }
 
   function redraw() {
@@ -148,7 +234,7 @@ export function createUI(callbacks) {
     const me = mySeat();
     const myTurn = view.currentId === view.you;
     const out = {
-      prompt: '', buttons: [], glow: [], onMine: null, theirsGlow: [], onTheirs: null, onDeck: null, onStack: null,
+      prompt: '', tone: '', buttons: [], glow: [], onMine: null, theirsGlow: [], onTheirs: null, onDeck: null, onStack: null,
     };
 
     if (isOver()) {
@@ -160,16 +246,19 @@ export function createUI(callbacks) {
       return out;
     }
 
+    const canDraw = myTurn && view.phase === 'turn' && performance.now() >= drawReadyAt;
     out.prompt = myTurn ? 'Your turn' : `${nameOf(view.currentId)}'s turn`;
+    if (!myTurn && view.phase === 'power') Object.assign(out, { prompt: describePower(), tone: 'power' });
+    else if (notice && performance.now() < notice.until && !canDraw) Object.assign(out, { prompt: notice.text, tone: notice.tone });
     // Whoever's turn it is, you can choose a card and then tap the stack to throw it.
     if (view.top) out.onMine = choose;
     if (selection.slots.length) out.onStack = () => throwCards(selection);
     else if (lastChance && performance.now() - topSeenAt < LAST_TAP_MS) out.onStack = () => throwCards(lastChance);
 
-    if (myTurn && view.phase === 'turn') {
+    if (canDraw) {
       out.onDeck = () => act({ type: 'draw' });
     } else if (myTurn && view.phase === 'drawn') {
-      out.prompt = 'Keep it or play it';
+      Object.assign(out, { prompt: 'Keep it or play it', tone: '' });
       out.glow = ALL_SLOTS;
       out.onMine = (slot) => act({ type: 'keep', slot });
       out.onStack = () => act({ type: 'discard' });
@@ -219,7 +308,23 @@ export function createUI(callbacks) {
     redraw();
   }
 
+  const lastLook = () => (view.power?.stage === 'look' ? view.moves.findLast((m) => m.kind === 'look')?.places ?? [] : []);
+
+  // What everyone else reads while a power card is being used.
+  function describePower() {
+    const { type, playerId } = view.power;
+    const using = `${nameOf(playerId)} is using ${withArticle(type)}`;
+    const [place] = lastLook();
+    if (!place) {
+      return `${using} ${{ 7: 'to see their own card', 8: "to see someone's card", J: 'to blind swap', Q: 'to compare two cards' }[type]}`;
+    }
+    if (type === 'Q') return `${using}: swap these two cards?`;
+    const whose = { [playerId]: 'their own', [view.you]: 'your' }[place.playerId] ?? `${nameOf(place.playerId)}'s`;
+    return `${using} on ${whose} ${SLOT_NAMES[place.slot]} card`;
+  }
+
   function powerControls(out) {
+    out.tone = '';
     const { type, stage } = view.power;
     const done = (swap) => act({ type: 'powerDone', swap });
     if (stage === 'look') {
@@ -303,6 +408,7 @@ export function createUI(callbacks) {
   function updateSeat(seat, player, isMe, controls) {
     seat.root.classList.toggle('is-me', isMe);
     seat.root.classList.toggle('is-current', player.id === view.currentId && view.phase !== 'peek');
+    seat.root.classList.toggle('is-power', player.id === view.power?.playerId);
     seat.root.classList.toggle('is-away', !player.connected);
     seat.name.textContent = isMe ? `${player.name} (you)` : player.name;
     const info = [`${player.total} pts`];
@@ -313,6 +419,7 @@ export function createUI(callbacks) {
 
     const glow = isMe ? controls.glow : controls.theirsGlow;
     const canTap = Boolean(isMe ? controls.onMine : controls.onTheirs);
+    const looks = lastLook().filter((p) => p.playerId === player.id).map((p) => p.slot);
     player.slots.forEach((slotInfo, slot) => {
       const node = seat.cards[slot];
       const tappable = Boolean(slotInfo) && canTap && (isMe || TOP_SLOTS.includes(slot));
@@ -321,7 +428,8 @@ export function createUI(callbacks) {
       else if (!slotInfo.card) classes.push('card-back');
       if (slotInfo && glow.includes(slot)) classes.push('is-active');
       if (isMe && selection.slots.includes(slot)) classes.push('is-selected');
-      if (slotInfo?.mark) classes.push(`mark-${slotInfo.mark}`);
+      if (looks.includes(slot)) classes.push('mark-looked');
+      else if (slotInfo?.mark) classes.push(`mark-${slotInfo.mark}`);
       drawFace(node, slotInfo?.card ?? null, classes, !isMe);
       node.disabled = !tappable;
       const content = !slotInfo ? 'empty' : slotInfo.card ? cardText(slotInfo.card) : 'face down';
@@ -354,9 +462,9 @@ export function createUI(callbacks) {
     $('drawn-label').textContent = view.drawn ? POWER_LABELS[view.drawn.rank] ?? 'You drew' : 'Drawn';
   }
 
-  function drawStatus({ prompt, buttons }) {
+  function drawStatus({ prompt, tone, buttons }) {
     if ($('prompt').textContent !== prompt) $('prompt').textContent = prompt;
-    $('prompt').classList.toggle('is-mine', view.currentId === view.you);
+    $('prompt').className = ['prompt', tone ? `tone-${tone}` : view.currentId === view.you && 'is-mine'].filter(Boolean).join(' ');
     buttonHandlers = buttons.map((b) => b.onClick);
     const signature = JSON.stringify(buttons.map((b) => [b.label, b.kind]));
     if (signature === actionsSignature) return;
