@@ -2,10 +2,13 @@
 
 import { createUI } from './ui.js';
 import { GuestSession, HostSession, isValidCode } from './net.js';
+import { updateIfOutdated } from './update.js';
 
 const NAME_KEY = 'baku.name';
 const TOKEN_KEY = 'baku.token'; // this browser's place in its latest room, for rejoining after closing a tab
 const TAB_KEY = 'baku.session'; // this tab's place, for rejoining after a refresh
+const HOST_KEY = 'baku.hosting'; // the whole game, if this tab is the host, for the same reason
+const UPDATED_KEY = 'baku.justUpdated';
 
 let session = null;
 let started = false;
@@ -33,6 +36,7 @@ const handlers = {
   },
   onReject: (message) => ui.toast(message),
   onStatus: (message) => ui.setConnection(message),
+  onSave: (snapshot) => save(sessionStorage, HOST_KEY, snapshot),
   onIdentity(code, token) {
     save(sessionStorage, TAB_KEY, { code, token });
     save(localStorage, TOKEN_KEY, { code, token });
@@ -49,7 +53,11 @@ async function open(name, connect) {
   ui.setConnection('Connecting...');
   ui.setBusy(true);
   try {
+    save(sessionStorage, UPDATED_KEY, true);
+    if (await updateIfOutdated()) return;
+    sessionStorage.removeItem(UPDATED_KEY);
     session = await connect();
+    keepScreenOn();
   } catch (error) {
     goHome();
     ui.setHomeError(error.message);
@@ -64,6 +72,7 @@ function join(name, code) {
     ui.setHomeError('Room codes are 5 letters and numbers, for example K7MPX.');
     return;
   }
+  setRoomInUrl(code);
   open(name, () => GuestSession.join(name, code, savedIdentity(code), handlers));
 }
 
@@ -88,6 +97,7 @@ function goHome() {
   session = null;
   started = false;
   sessionStorage.removeItem(TAB_KEY);
+  sessionStorage.removeItem(HOST_KEY);
   setRoomInUrl(null);
   ui.setConnection(null);
   ui.showScreen('home');
@@ -101,6 +111,12 @@ async function copyLink() {
   } catch {
     window.prompt('Copy this link:', location.href);
   }
+}
+
+// The game runs in the host's page, so it stops if the host's phone locks itself.
+async function keepScreenOn() {
+  if (!session || document.visibilityState !== 'visible') return;
+  try { await navigator.wakeLock?.request('screen'); } catch { /* not allowed, for example on low battery */ }
 }
 
 function setRoomInUrl(code) {
@@ -122,6 +138,13 @@ function load(storage, key) {
   try { return JSON.parse(storage.getItem(key)); } catch { return null; }
 }
 
+document.addEventListener('visibilitychange', keepScreenOn);
+
+// An invite link opened in a tab that already shows Baku only changes the address.
+window.addEventListener('hashchange', () => {
+  if (!session && roomFromUrl()) document.getElementById('code').value = roomFromUrl();
+});
+
 window.addEventListener('beforeunload', (event) => {
   if (session?.isHost && session.hasGuests) event.preventDefault();
 });
@@ -131,5 +154,14 @@ const room = roomFromUrl();
 document.getElementById('name').value = savedName;
 document.getElementById('code').value = room;
 ui.showScreen('home');
+if (load(sessionStorage, UPDATED_KEY)) {
+  sessionStorage.removeItem(UPDATED_KEY);
+  ui.toast('Baku has been updated. Please try again.');
+}
 // A refresh in the middle of a game goes straight back to the table.
-if (room && load(sessionStorage, TAB_KEY)?.code === room) join(savedName, room);
+const hosting = load(sessionStorage, HOST_KEY);
+if (room && hosting?.code === room) {
+  open(savedName, () => HostSession.resume(hosting, handlers));
+} else if (room && load(sessionStorage, TAB_KEY)?.code === room) {
+  join(savedName, room);
+}

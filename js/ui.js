@@ -99,7 +99,7 @@ export function createUI(callbacks) {
     $('start').disabled = !enough;
     $('lobby-hint').textContent = !enough
       ? 'Share the invite link. You need at least 2 players.'
-      : isHost ? 'Start when everyone is here. Keep this tab open: the game runs in it.'
+      : isHost ? 'Start when everyone is here. The game runs on your screen: if you switch apps to share the link, come back here.'
         : 'Waiting for the host to start.';
   }
 
@@ -224,6 +224,9 @@ export function createUI(callbacks) {
   const isOver = () => view.phase === 'roundEnd' || view.phase === 'matchEnd';
   const mySeat = () => view.players.find((p) => p.id === view.you);
   const nameOf = (id) => view.players.find((p) => p.id === id)?.name ?? '';
+  // An Ace or Joker on top can be claimed by anyone with 3 or 4 cards.
+  const canClaim = () => Boolean(view.top) && isNegative(view.top) && [3, 4].includes(cardCount(mySeat()))
+    && !isOver() && !(view.phase === 'drawn' && view.currentId === view.you);
   const cardCount = (player) => player.slots.filter(Boolean).length;
 
   // Works out what each tap does now. Everything is played by tapping cards: the pile to
@@ -250,6 +253,15 @@ export function createUI(callbacks) {
     out.prompt = myTurn ? 'Your turn' : `${nameOf(view.currentId)}'s turn`;
     if (!myTurn && view.phase === 'power') Object.assign(out, { prompt: describePower(), tone: 'power' });
     else if (notice && performance.now() < notice.until && !canDraw) Object.assign(out, { prompt: notice.text, tone: notice.tone });
+    if (canClaim()) {
+      const needed = cardCount(me) === 4 ? 2 : 1;
+      const claim = `claim the ${rankName(view.top.rank)}: tap ${needed === 2 ? 'two cards that make 9' : 'a 9'}`;
+      const chosen = selection.slots.length;
+      out.tone = 'claim';
+      if (chosen === needed) out.prompt = 'Now tap the stack to claim';
+      else if (chosen) out.prompt = 'Now tap the second card';
+      else out.prompt = canDraw ? `Your turn, or ${claim}` : `C${claim.slice(1)}`;
+    }
     // Whoever's turn it is, you can choose a card and then tap the stack to throw it.
     if (view.top) out.onMine = choose;
     if (selection.slots.length) out.onStack = () => throwCards(selection);
@@ -451,11 +463,11 @@ export function createUI(callbacks) {
     $('deck-count').textContent = `${view.deckCount} left`;
 
     drawFace($('stack'), view.stackTop, [
-      'card', 'stack', ...(view.stackTop ? [] : ['card-empty']), ...(onStack ? ['is-active'] : []),
+      'card', 'stack', ...(view.stackTop ? [] : ['card-empty']), ...(onStack ? ['is-active'] : []), ...(canClaim() ? ['can-claim'] : []),
     ]);
     $('stack').disabled = !onStack;
     $('stack').setAttribute('aria-label', `Stack, ${view.stackTop ? `${cardText(view.stackTop)} on top` : 'empty'}`);
-    $('stack-label').textContent = selection.slots.length ? 'Throw here' : 'Stack';
+    $('stack-label').textContent = selection.slots.length ? 'Throw here' : canClaim() ? 'Claim it?' : 'Stack';
 
     $('drawn-pile').classList.toggle('is-visible', view.hasDrawn);
     drawFace($('drawn'), view.drawn, ['card', ...(view.drawn ? [] : ['card-back'])]);

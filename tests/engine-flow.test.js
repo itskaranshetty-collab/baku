@@ -1,6 +1,7 @@
 // Longer-running situations that the focused rules tests do not reach.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import {
   DISCONNECT_GRACE_MS, LATE_MS, TURN_GAP_MS, applyAction, createGame, setConnected, tick, viewFor,
 } from '../js/engine.js';
@@ -185,4 +186,10 @@ test('everyone is told the same moves, and never the hidden cards involved', () 
   state = act(act(state, 'p1', { type: 'draw' }), 'p1', { type: 'keep', slot: 1 });
   const { seq: _, ...kept } = same();
   assert.deepEqual(kept, { kind: 'keep', playerId: 'p1', slots: [1], cards: [{ rank: '10', suit: 'S' }] }, 'the kept King stays secret');
+});
+
+test('version.txt matches the version in the code, so that pages do not keep updating themselves', () => {
+  const code = readFileSync(new URL('../js/update.js', import.meta.url), 'utf8');
+  const published = readFileSync(new URL('../version.txt', import.meta.url), 'utf8');
+  assert.equal(code.match(/VERSION = (\d+)/)[1], published.trim());
 });

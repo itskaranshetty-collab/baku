@@ -2,12 +2,15 @@
 // and receive only their own view. Both session types share one interface:
 //   send(action), leave(), and the handlers passed in:
 //   onLobby(lobby, youId), onView(view), onReject(message), onStatus(message|null), onClosed(message)
+// The host also reports onSave(snapshot), which HostSession.resume can pick up after a refresh.
 
 import {
   applyAction, createGame, normaliseConfig, setConnected, tick, viewFor, DEFAULT_CONFIG, MAX_PLAYERS,
 } from './engine.js';
 
-// Raise the version when the messages change, so that old and new pages cannot join each other.
+// Raise this when the messages change. The host turns away players on another version and tells
+// them to refresh. The prefix must stay the same, or they would only see "no game found".
+const PROTOCOL = 3;
 const ID_PREFIX = 'baku-card-game-v3-';
 // No letters or digits that are easily confused when read aloud.
 const CODE_LETTERS = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789';
@@ -17,7 +20,12 @@ const PING_MS = 3000;
 const SILENCE_MS = 12000;
 const CONNECT_TIMEOUT_MS = 15000;
 const RETRY_MS = 3000;
-const GIVE_UP_MS = 90000;
+const GIVE_UP_MS = 180000;
+// How long to keep looking for a game: the host may be in another app, sending the invite.
+const FIND_MS = 30000;
+const REOPEN_MS = 120000;
+// How long a refreshed host waits for the others to come back to the waiting room.
+const LOBBY_RETURN_MS = 45000;
 
 export function isValidCode(code) {
   return code.length === CODE_LENGTH && [...code].every((c) => CODE_LETTERS.includes(c));
@@ -35,9 +43,18 @@ function randomText(length, letters) {
 const newCode = () => randomText(CODE_LENGTH, CODE_LETTERS);
 const newToken = () => randomText(24, 'abcdefghijklmnopqrstuvwxyz0123456789');
 
-function openPeer(id) {
+// How browsers find a direct route to each other. There is no relay (TURN) server: the ones
+// PeerJS lists by default no longer exist. Two strict networks may therefore fail to connect.
+const PEER_CONFIG = {
+  iceServers: [{ urls: ['stun:stun.l.google.com:19302', 'stun:stun.cloudflare.com:3478'] }],
+};
+
+const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+// token proves to the introduction service that a returning host owns the room code.
+function openPeer(id, token) {
   return new Promise((resolve, reject) => {
-    const peer = id ? new window.Peer(id) : new window.Peer();
+    const peer = id ? new window.Peer(id, { token, config: PEER_CONFIG }) : new window.Peer({ config: PEER_CONFIG });
     const timer = setTimeout(() => finish(new Error('timeout')), CONNECT_TIMEOUT_MS);
     const finish = (error) => {
       clearTimeout(timer);
@@ -58,9 +75,9 @@ function openPeer(id) {
 
 function describeError(error) {
   switch (error?.type) {
-    case 'peer-unavailable': return 'No game found with that code. Check the code, and that the host still has the game open.';
+    case 'peer-unavailable': return 'No game found with that code. Check the code, and ask the host to have Baku open on their screen.';
     case 'browser-incompatible': return 'This browser does not support peer-to-peer connections.';
-    default: return 'Could not connect. Check your internet connection. Some work networks and VPNs block this.';
+    default: return 'Could not connect to the host. Try again, or switch between Wi-Fi and mobile data. Some work networks and VPNs block this.';
   }
 }
 
@@ -70,24 +87,41 @@ export class HostSession {
   static async create(name, handlers) {
     for (let attempt = 0; ; attempt++) {
       const code = newCode();
+      const peerToken = newToken();
       try {
-        const peer = await openPeer(ID_PREFIX + code);
-        return new HostSession(peer, code, cleanName(name), handlers);
+        const peer = await openPeer(ID_PREFIX + code, peerToken);
+        const host = { id: 'p1', name: cleanName(name), token: null };
+        return new HostSession(peer, { code, peerToken, nextId: 2, config: DEFAULT_CONFIG, members: [host], game: null }, handlers);
       } catch (error) {
         if (error.type !== 'unavailable-id' || attempt >= 4) throw new Error(describeError(error));
       }
     }
   }
 
-  constructor(peer, code, name, handlers) {
+  // Reopens a room after the host's page was reloaded. The others reconnect by themselves.
+  static async resume(saved, handlers) {
+    const deadline = Date.now() + REOPEN_MS;
+    for (;;) {
+      try {
+        return new HostSession(await openPeer(ID_PREFIX + saved.code, saved.peerToken), saved, handlers);
+      } catch (error) {
+        if (Date.now() > deadline) throw new Error(describeError(error));
+        await pause(2000);
+      }
+    }
+  }
+
+  constructor(peer, saved, handlers) {
     this.peer = peer;
-    this.code = code;
+    this.peerToken = saved.peerToken;
+    this.code = saved.code;
     this.handlers = handlers;
     this.youId = 'p1';
-    this.nextId = 2;
-    this.config = { ...DEFAULT_CONFIG };
-    this.members = [{ id: this.youId, name, token: null, conn: null, lastSeen: 0 }];
-    this.game = null;
+    this.nextId = saved.nextId;
+    this.config = { ...saved.config };
+    this.members = saved.members.map((m) => ({ ...m, conn: null, lastSeen: Date.now() }));
+    this.game = saved.game;
+    for (const m of this.members) if (this.game && m.id !== this.youId) this.game = setConnected(this.game, m.id, false);
     this.stopped = false;
 
     peer.on('connection', (conn) => this.#accept(conn));
@@ -97,7 +131,20 @@ export class HostSession {
     });
     peer.on('error', (error) => console.warn('Peer error:', error.type));
     this.timer = setInterval(() => this.#onTick(), TICK_MS);
-    this.#sendLobby();
+
+    // After a phone sleeps or changes network, the introduction service may have forgotten
+    // this room without the page noticing, so register again. Games in progress carry on.
+    let hiddenAt = 0;
+    this.onVisible = () => {
+      if (document.visibilityState === 'hidden') hiddenAt = Date.now();
+      else if (Date.now() - hiddenAt > 3000) this.#register();
+    };
+    this.onOnline = () => this.#register();
+    document.addEventListener('visibilitychange', this.onVisible);
+    window.addEventListener('online', this.onOnline);
+
+    if (this.game) this.#sendViews();
+    else this.#sendLobby();
   }
 
   get isHost() { return true; }
@@ -123,9 +170,22 @@ export class HostSession {
     this.#sendViews();
   }
 
+  #register() {
+    if (this.stopped || this.peer.destroyed) return;
+    if (!this.peer.disconnected) this.peer.disconnect();
+    this.peer.reconnect();
+  }
+
+  #save() {
+    const { code, peerToken, nextId, config, game } = this;
+    this.handlers.onSave?.({ code, peerToken, nextId, config, game, members: this.members.map(({ id, name, token }) => ({ id, name, token })) });
+  }
+
   leave() {
     this.stopped = true;
     clearInterval(this.timer);
+    document.removeEventListener('visibilitychange', this.onVisible);
+    window.removeEventListener('online', this.onOnline);
     for (const m of this.members) if (m.conn?.open) m.conn.send({ t: 'closed', message: 'The host ended the game.' });
     // Give the goodbye a moment to go out before the connections close.
     setTimeout(() => this.peer.destroy(), 300);
@@ -149,7 +209,14 @@ export class HostSession {
     conn.on('error', lost);
   }
 
-  #join(conn, { token, sameTab, name }) {
+  #join(conn, { token, sameTab, name, protocol = 3 }) {
+    const refuse = (message) => {
+      conn.send({ t: 'closed', message });
+      setTimeout(() => conn.close(), 500);
+      return null;
+    };
+    if (protocol !== PROTOCOL) return refuse('You and the host have different versions of Baku. Both of you should refresh the page.');
+
     const known = typeof token === 'string' ? this.members.find((m) => m.token === token) : null;
     // A second tab in the same browser sends the same saved token. In the waiting
     // room, treat it as another player unless it is really the same tab reloading.
@@ -162,11 +229,6 @@ export class HostSession {
       return known;
     }
 
-    const refuse = (message) => {
-      conn.send({ t: 'closed', message });
-      setTimeout(() => conn.close(), 500);
-      return null;
-    };
     if (this.game) return refuse('That game has already started.');
     if (this.members.length >= MAX_PLAYERS) return refuse('That game is full.');
 
@@ -231,7 +293,14 @@ export class HostSession {
   #onTick() {
     const now = Date.now();
     for (const m of this.members) if (m.conn && now - m.lastSeen > SILENCE_MS) this.#drop(m);
-    if (!this.game) return;
+    if (!this.game) {
+      const here = this.members.filter((m) => m.conn || m.id === this.youId || now - m.lastSeen < LOBBY_RETURN_MS);
+      if (here.length < this.members.length) {
+        this.members = here;
+        this.#sendLobby();
+      }
+      return;
+    }
     const next = tick(this.game, { now });
     if (next !== this.game) {
       this.game = next;
@@ -247,6 +316,7 @@ export class HostSession {
       players: this.members.map(({ id, name }) => ({ id, name })),
     };
     for (const m of this.members) if (m.conn?.open) m.conn.send({ t: 'lobby', lobby });
+    this.#save();
     this.handlers.onLobby(lobby, this.youId);
   }
 
@@ -255,6 +325,7 @@ export class HostSession {
     for (const m of this.members) {
       if (m.conn?.open) m.conn.send({ t: 'view', view: viewFor(this.game, m.id, now) });
     }
+    this.#save();
     this.handlers.onView(viewFor(this.game, this.youId, now));
   }
 }
@@ -265,13 +336,20 @@ export class GuestSession {
   // identity: { token, sameTab } from an earlier visit, if any.
   static async join(name, code, identity, handlers) {
     const session = new GuestSession(cleanName(name), code, identity, handlers);
-    try {
-      await session.#connect();
-    } catch (error) {
-      session.#stop();
-      throw new Error(error.refusal ?? describeError(error));
+    const deadline = Date.now() + FIND_MS;
+    for (;;) {
+      try {
+        await session.#connect();
+        return session;
+      } catch (error) {
+        if (error.refusal || error.type === 'browser-incompatible' || Date.now() > deadline) {
+          session.#stop();
+          throw new Error(error.refusal ?? describeError(error));
+        }
+        handlers.onStatus('Looking for the game. The host needs to have Baku open on their screen.');
+        await pause(2000);
+      }
     }
-    return session;
   }
 
   constructor(name, code, identity, handlers) {
@@ -334,7 +412,7 @@ export class GuestSession {
       const timer = setTimeout(() => settle(new Error('timeout')), CONNECT_TIMEOUT_MS);
       peer.on('error', settle);
       conn.on('open', () => {
-        conn.send({ t: 'hello', name: this.name, token: this.token, sameTab: this.sameTab });
+        conn.send({ t: 'hello', name: this.name, token: this.token, sameTab: this.sameTab, protocol: PROTOCOL });
       });
       conn.on('data', (message) => {
         this.lastSeen = Date.now();
@@ -392,7 +470,7 @@ export class GuestSession {
       } catch (error) {
         if (error.refusal) return this.#close(error.refusal);
         if (Date.now() > deadline) return this.#close('Lost the connection to the host. The game may have ended.');
-        await new Promise((resolve) => setTimeout(resolve, RETRY_MS));
+        await pause(RETRY_MS);
       }
     }
   }

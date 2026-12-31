@@ -234,7 +234,7 @@ input::placeholder { color: var(--muted); opacity: 1; }
   align-items: center;
   justify-content: center;
   width: var(--card-w);
-  aspect-ratio: 5 / 7;
+  height: calc(var(--card-w) * 1.4); /* aspect-ratio lets Safari stretch some cards by a pixel or two */
   margin: 0;
   padding: 0;
   font: inherit;
@@ -277,6 +277,7 @@ input::placeholder { color: var(--muted); opacity: 1; }
 }
 
 .card.is-active { box-shadow: 0 0 0 3px var(--cyan), 0 0 16px 3px var(--cyan-soft); }
+.card.can-claim { box-shadow: 0 0 0 4px var(--yellow), 0 0 24px 8px rgba(251, 226, 160, 0.45); animation: beckon 0.9s ease-in-out infinite alternate; }
 .card.mark-placed { box-shadow: 0 0 0 3px var(--text), 0 0 14px 4px var(--cyan-soft); }
 .card.mark-looked { box-shadow: 0 0 0 3px var(--lavender), 0 0 14px 4px rgba(202, 191, 250, 0.4); }
 .card.mark-swapped { box-shadow: 0 0 0 3px var(--lavender); }
@@ -319,6 +320,10 @@ input::placeholder { color: var(--muted); opacity: 1; }
 
 @media (hover: hover) {
   .card:enabled:hover:not(.is-selected) { transform: translateY(-3px); }
+}
+
+@keyframes beckon {
+  to { box-shadow: 0 0 0 4px var(--yellow), 0 0 10px 2px rgba(251, 226, 160, 0.3); }
 }
 
 @keyframes shake {
@@ -404,7 +409,7 @@ input::placeholder { color: var(--muted); opacity: 1; }
 .drawn-pile.is-visible { visibility: visible; }
 
 /* Tall enough for two lines or for buttons, so that nothing below moves. */
-.status { display: grid; justify-items: center; align-content: start; gap: 8px; min-width: 0; min-height: 80px; }
+.status { display: grid; justify-items: center; align-content: start; gap: 8px; min-width: 0; min-height: 88px; }
 
 .prompt {
   max-width: 100%;
@@ -417,6 +422,7 @@ input::placeholder { color: var(--muted); opacity: 1; }
 .prompt.is-mine { font-weight: 700; color: var(--text); }
 .prompt[class*="tone-"] { padding: 5px 14px; font-weight: 700; line-height: 1.25; border-radius: 16px; }
 .prompt.tone-power { color: var(--lavender); background: rgba(202, 191, 250, 0.16); }
+.prompt.tone-claim { color: #3a2c05; background: var(--yellow); }
 .prompt.tone-swap { color: #231c45; background: var(--lavender); }
 .prompt.tone-stay { color: var(--text); background: var(--panel-2); }
 .status .actions:empty { display: none; }
