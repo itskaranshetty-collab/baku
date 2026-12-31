@@ -1,0 +1,187 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Baku</title>
+  <meta name="description" content="Baku, an online card game of memory and nerve for 2 to 6 players.">
+  <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><rect x='6' y='2' width='20' height='28' rx='3' fill='%23b3261e'/><text x='16' y='22' font-size='16' font-family='Georgia' text-anchor='middle' fill='white'>B</text></svg>">
+  <link rel="stylesheet" href="css/style.css">
+</head>
+<body>
+  <header class="topbar">
+    <span class="brand">Baku</span>
+    <span id="topbar-info" class="topbar-info"></span>
+    <button id="rules-open" class="btn btn-quiet" type="button">How to play</button>
+    <button id="leave" class="btn btn-quiet" type="button" hidden>Leave</button>
+  </header>
+
+  <p id="connection" class="connection" role="status" hidden></p>
+
+  <main>
+    <section id="screen-home" class="screen home">
+      <h1>Baku</h1>
+      <p class="lead">A card game of memory and nerve for 2 to 6 players.</p>
+      <form id="home-form" class="panel" autocomplete="off">
+        <label class="field">
+          <span>Your name</span>
+          <input id="name" type="text" maxlength="16" required placeholder="Name">
+        </label>
+        <div id="join-block">
+          <label class="field">
+            <span>Room code</span>
+            <input id="code" type="text" maxlength="5" placeholder="Room code" autocapitalize="characters" spellcheck="false">
+          </label>
+          <button id="join" class="btn btn-primary" type="submit">Join game</button>
+        </div>
+        <p class="divider"><span>or</span></p>
+        <button id="create" class="btn" type="button">Create a new game</button>
+        <p id="home-error" class="error" role="alert" hidden></p>
+      </form>
+    </section>
+
+    <section id="screen-lobby" class="screen lobby" hidden>
+      <h1>Waiting room</h1>
+      <div class="panel">
+        <p class="room-code-label">Room code</p>
+        <p id="lobby-code" class="room-code"></p>
+        <button id="copy-link" class="btn" type="button">Copy invite link</button>
+      </div>
+      <div class="panel">
+        <h2>Players <span id="lobby-count"></span></h2>
+        <ul id="lobby-players" class="player-list"></ul>
+      </div>
+      <fieldset id="lobby-settings" class="panel settings">
+        <legend>Settings</legend>
+        <label class="field"><span>Rounds</span>
+          <input id="cfg-rounds" type="number" min="1" max="20" step="1"></label>
+        <label class="field"><span>Jokers</span>
+          <select id="cfg-jokers"><option value="2">2</option><option value="3">3</option></select></label>
+        <label class="field"><span>Seconds to match</span>
+          <input id="cfg-window" type="number" min="2" max="20" step="1"></label>
+      </fieldset>
+      <button id="start" class="btn btn-primary btn-large" type="button" hidden>Deal the cards</button>
+      <p id="lobby-hint" class="hint"></p>
+    </section>
+
+    <section id="screen-table" class="screen table" hidden>
+      <section id="results" class="panel results" aria-label="Scores" hidden></section>
+
+      <div id="opponents" class="opponents"></div>
+
+      <div class="centre">
+        <div class="pile">
+          <button id="deck" class="card card-back deck" type="button" aria-label="Draw pile"></button>
+          <span id="deck-count" class="pile-label"></span>
+        </div>
+        <div class="pile">
+          <div id="stack" class="card stack"></div>
+          <span id="stack-label" class="pile-label">Stack</span>
+        </div>
+        <div id="drawn-pile" class="pile drawn-pile">
+          <div id="drawn" class="card"></div>
+          <span id="drawn-label" class="pile-label">Drawn</span>
+        </div>
+      </div>
+
+      <div class="status">
+        <p id="prompt" class="prompt" aria-live="polite"></p>
+        <div id="timer" class="timer" aria-hidden="true"><div id="timer-bar" class="timer-bar"></div></div>
+        <div id="actions" class="actions"></div>
+      </div>
+
+      <div id="my-seat" class="my-seat"></div>
+
+      <div class="bottom-bar">
+        <button id="baku" class="btn btn-baku" type="button">Call Baku!</button>
+      </div>
+
+      <details class="log-panel" open>
+        <summary>What happened</summary>
+        <ol id="log" class="log"></ol>
+      </details>
+    </section>
+  </main>
+
+  <div id="toast" class="toast" role="alert" hidden></div>
+
+  <dialog id="baku-dialog" class="dialog">
+    <form method="dialog">
+      <h2>Call Baku?</h2>
+      <p id="baku-warning"></p>
+      <div class="actions">
+        <button class="btn" value="cancel">Not yet</button>
+        <button class="btn btn-baku" value="confirm">Call Baku!</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="rules" class="dialog rules" aria-labelledby="rules-title">
+    <!-- RULES:START -->
+    <h2 id="rules-title">How to play Baku</h2>
+
+    <h3>The goal</h3>
+    <p>Finish with the fewest points. Play with 2 to 6 players.</p>
+
+    <h3>Card values</h3>
+    <p>Suits do not matter. Only the value counts. The deck has 2 or 3 Jokers.</p>
+    <table class="card-values">
+      <thead>
+        <tr><th scope="col">Card</th><th scope="col">Points</th></tr>
+      </thead>
+      <tbody>
+        <tr><th scope="row">2 to 10</th><td>Face value</td></tr>
+        <tr><th scope="row">Jack</th><td>11</td></tr>
+        <tr><th scope="row">Queen</th><td>12</td></tr>
+        <tr><th scope="row">King</th><td>13</td></tr>
+        <tr><th scope="row">Ace</th><td>-1</td></tr>
+        <tr><th scope="row">Joker</th><td>-2</td></tr>
+      </tbody>
+    </table>
+
+    <h3>Setup</h3>
+    <p>Each player gets 4 face-down cards in a 2 by 2 grid. Look at your bottom two cards once and remember them. Looking again at the start costs +5.</p>
+
+    <h3>On your turn</h3>
+    <ol>
+      <li>Draw the top card of the face-down pile.</li>
+      <li>Either keep it, which means it must replace one of your cards, and that card goes to the stack. Or play the drawn card straight to the stack.</li>
+      <li>Once a card lands on the stack, everyone, including you, can throw away a card of the same number. There are a few seconds to do this (5 by default; the host can change it), and several players can do it. If everyone passes, play moves on early. A wrong card costs +5, is shown to everyone, and goes back to its place.</li>
+    </ol>
+
+    <h3>Power cards</h3>
+    <p>Power cards are optional, and only work when drawn from the pile and played straight to the stack. They only work on top-row cards and are used after the matching time ends.</p>
+    <ul>
+      <li><strong>7:</strong> look at one of your own top cards.</li>
+      <li><strong>8:</strong> look at one of another player's top cards.</li>
+      <li><strong>Jack:</strong> swap one of your top cards with another player's top card, without looking.</li>
+      <li><strong>Queen:</strong> the same, but you see both cards first and can decide not to swap.</li>
+    </ul>
+
+    <h3>Claiming an Ace or Joker</h3>
+    <p>When an Ace or Joker is thrown on the stack, any player can claim it.</p>
+    <ul>
+      <li>With 4 cards: play two cards that add up to 9. Negatives count, so 10 + Ace and Jack + Joker both work.</li>
+      <li>With 3 cards: play a single 9.</li>
+    </ul>
+    <p>The cards you play go to the stack and the Ace or Joker takes a place they left, so either way you end up with 3 cards. With 1 or 2 cards you cannot claim. The first correct claim wins. A wrong claim costs +5 and your cards go back.</p>
+
+    <h3>Ending a round</h3>
+    <p>Anyone can call Baku at any time once play has started, except while a power card is being used. Most people wait for 2 full rounds of turns.</p>
+    <p>All cards are revealed and scored: your cards plus your penalties from that round. If you lose all your cards, that is an Auto-Baku and the round ends at once, scored the same way with 0 for cards.</p>
+    <ul>
+      <li>If the caller does not have the lowest points: +20 for the caller.</li>
+      <li>If the caller ties for lowest: +10 for each tied player who did not call.</li>
+    </ul>
+
+    <h3>Winning</h3>
+    <p>Scores add up over the match (5 rounds by default; the host can change it). Lowest total wins.</p>
+    <!-- RULES:END -->
+    <form method="dialog"><button class="btn btn-primary">Close</button></form>
+  </dialog>
+
+  <noscript>Baku needs JavaScript to run.</noscript>
+  <script src="vendor/peerjs.min.js"></script>
+  <script type="module" src="js/main.js"></script>
+</body>
+</html>
