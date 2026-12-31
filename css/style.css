@@ -16,10 +16,10 @@
   --pink: #f6b4c2;
   --pink-deep: #e58fa3;
   --lavender: #cabffa;
-  --paper: #f2fafa;
+  --paper: #fcfefe;
   --paper-edge: #c3dcdf;
   --ink: #17323b;
-  --suit-red: #bd3a5a;
+  --suit-red: #cf1f33;
   --back: #6fbcc6;
   --back-line: #a9dfe5;
   --radius: 14px;
@@ -255,20 +255,10 @@ input::placeholder { color: var(--muted); opacity: 1; }
 .card:disabled { color: var(--ink); }
 .card.is-red, .card.is-red:disabled { color: var(--suit-red); }
 
-.rank { font-size: calc(var(--card-w) * 0.46); font-weight: 800; line-height: 1; }
-.suit { font-size: calc(var(--card-w) * 0.28); line-height: 1.1; }
-.is-joker .suit { font-size: calc(var(--card-w) * 0.22); font-weight: 700; }
-
-.corner {
-  position: absolute;
-  font-size: calc(var(--card-w) * 0.16);
-  font-weight: 700;
-  line-height: 1;
-}
-
-.corner-start { top: 6%; left: 8%; }
-.corner-end { right: 8%; bottom: 6%; transform: rotate(180deg); }
-.opponents .corner { display: none; }
+.face { display: block; width: 100%; height: 100%; fill: currentColor; pointer-events: none; }
+.face text { font-weight: 700; }
+.face .red-mark { fill: var(--suit-red); }
+.face .black-mark { fill: var(--ink); }
 
 .card-back {
   background:

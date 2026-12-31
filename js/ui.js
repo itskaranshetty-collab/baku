@@ -4,8 +4,8 @@
 import {
   BOTTOM_SLOTS, FAILED_BAKU_PENALTY, JOKER, MAX_PLAYERS, MIN_PLAYERS, PENALTY, TOP_SLOTS, isNegative, rankName,
 } from './engine.js';
+import { cardFace, preloadCards } from './cards.js';
 
-const SUIT_SYMBOLS = { S: '\u2660', H: '\u2665', D: '\u2666', C: '\u2663' };
 const SUIT_NAMES = { S: 'spades', H: 'hearts', D: 'diamonds', C: 'clubs' };
 const SLOT_NAMES = ['top left', 'top right', 'bottom left', 'bottom right'];
 const ALL_SLOTS = [0, 1, 2, 3];
@@ -73,6 +73,7 @@ export function createUI(callbacks) {
   // -------------------------------------------------------------- lobby
 
   function renderLobby(lobby, youId) {
+    preloadCards();
     const isHost = lobby.hostId === youId;
     $('topbar-info').textContent = `Room ${lobby.code}`;
     $('lobby-code').textContent = lobby.code;
@@ -321,7 +322,7 @@ export function createUI(callbacks) {
       if (slotInfo && glow.includes(slot)) classes.push('is-active');
       if (isMe && selection.slots.includes(slot)) classes.push('is-selected');
       if (slotInfo?.mark) classes.push(`mark-${slotInfo.mark}`);
-      drawFace(node, slotInfo?.card ?? null, classes);
+      drawFace(node, slotInfo?.card ?? null, classes, !isMe);
       node.disabled = !tappable;
       const content = !slotInfo ? 'empty' : slotInfo.card ? cardText(slotInfo.card) : 'face down';
       node.setAttribute('aria-label', `${isMe ? 'Your' : `${player.name}'s`} ${SLOT_NAMES[slot]} card, ${content}`);
@@ -517,9 +518,8 @@ function cardText(card) {
   return card.rank === JOKER ? 'a Joker' : `${withArticle(card.rank)} of ${SUIT_NAMES[card.suit]}`;
 }
 
-function drawFace(node, card, classes) {
+function drawFace(node, card, classes, small = false) {
   if (card && (card.suit === 'H' || card.suit === 'D')) classes.push('is-red');
-  if (card?.rank === JOKER) classes.push('is-joker');
   const className = classes.join(' ');
   if (node.className !== className) node.className = className;
   const face = card ? `${card.rank}|${card.suit}` : '';
@@ -529,14 +529,7 @@ function drawFace(node, card, classes) {
     node.replaceChildren();
     return;
   }
-  const [rank, suit] = card.rank === JOKER ? ['\u2605', 'Joker'] : [card.rank, SUIT_SYMBOLS[card.suit]];
-  const corner = card.rank === JOKER ? '\u2605' : `${rank}${suit}`;
-  node.replaceChildren(
-    el('span', { class: 'corner corner-start' }, corner),
-    el('span', { class: 'rank' }, rank),
-    el('span', { class: 'suit' }, suit),
-    el('span', { class: 'corner corner-end' }, corner),
-  );
+  node.replaceChildren(cardFace(card, small));
   if (!matchMedia('(prefers-reduced-motion: reduce)').matches) {
     node.animate([{ transform: 'rotateY(90deg)' }, { transform: 'none' }], { duration: 140, easing: 'ease-out' });
   }
